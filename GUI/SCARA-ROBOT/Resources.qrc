@@ -1,0 +1,30 @@
+<RCC>
+    <qresource prefix="/new/prefix1">
+        <file>Logo-HCMUTE.png</file>
+        <file>power-button.png</file>
+        <file>power-on.png</file>
+        <file>down-right.png</file>
+        <file>left-down.png</file>
+        <file>right-down.png</file>
+        <file>right-up.png</file>
+        <file>down.png</file>
+        <file>left.png</file>
+        <file>right.png</file>
+        <file>up.png</file>
+        <file>exchange.png</file>
+        <file>OFF.png</file>
+        <file>ON.png</file>
+        <file>unlock.png</file>
+        <file>user.png</file>
+        <file>SCARAROBOT.jpeg</file>
+        <file>home.png</file>
+        <file>logout.png</file>
+        <file>monitor.png</file>
+        <file>robotic-arm.png</file>
+        <file>settings.png</file>
+        <file>start.png</file>
+        <file>stop.png</file>
+        <file>emergency-button.png</file>
+        <file>reset.png</file>
+    </qresource>
+</RCC>

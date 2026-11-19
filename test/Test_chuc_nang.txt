@@ -1,0 +1,878 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdbool.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_err.h"
+#include "esp_log.h"
+
+#include "rs485_bus.h"
+#include "ezservo_protocol.h"
+
+static const char *TAG = "MAIN";
+
+// Danh sach ID cua 4 driver (dat bang cong tac xoay tren driver)
+#define SERVO_COUNT           4
+static const uint8_t s_servo_ids[SERVO_COUNT] = { 0, 1, 2, 3 };
+
+#define SERVO_TIMEOUT_MS      200        // Thoi gian cho phan hoi moi lenh
+#define SERVO_PULSE_PER_REV   10000      // Phai trung voi tham so 0 tren driver (xem trong GUI)// mặc định là 9: 10000 xung/vòng
+#define SERVO_MAX_SPEED_PPS   500000     // Gioi han toc do (manual tr. 31)
+#define SERVO_MAX_PULSE       134217727  // Gioi han vi tri (manual tr. 31)
+
+#define CMD_LINE_MAX          128        // Do dai toi da 1 dong lenh
+#define CMD_MAX_TOKENS        16
+
+#define LIMIT_POLL_MS       50
+#define LIMIT_LEAVE_MS      5000
+
+static volatile bool s_patrol_run = false;
+/* =====================================
+ * BANG LENH
+ *
+ * Moi lenh co dang: <LENH> <ID|ALL> <tham so...>
+ * Them lenh moi = them 1 handler + 1 dong trong s_commands.
+ * ===================================== */
+
+// argv chi chua cac tham so phia sau ID
+typedef esp_err_t (*cmd_handler_t)(uint8_t id, int argc, char **argv);
+
+typedef struct
+{
+    const char   *name;       // Ten lenh go tren monitor
+    int           min_args;   // So tham so toi thieu sau ID
+    int           max_args;   // So tham so toi da sau ID
+    cmd_handler_t handler;
+    const char   *title;      // Ten hien trong log
+    const char   *usage;      // Cu phap
+} cmd_entry_t;
+
+
+/* =====================================
+ * TIEN ICH
+ * ===================================== */
+
+static void log_result(const char *title, uint8_t id, esp_err_t ret)
+{
+    if (ret == ESP_OK)
+    {
+        ESP_LOGI(TAG, "ID %u: %s thanh cong", id, title);
+    }
+    else
+    {
+        ESP_LOGE(TAG, "ID %u: %s that bai: %s", id, title, esp_err_to_name(ret));
+    }
+}
+
+// Doc ID 0 ~ 15 hoac ALL
+static bool parse_target(const char *text, uint8_t *id, bool *all)
+{
+    if (strcasecmp(text, "ALL") == 0)
+    {
+        *all = true;
+        return true;
+    }
+
+    char *end;
+    long value = strtol(text, &end, 10);
+
+    if (end == text || *end != '\0' || value < 0 || value > EZSERVO_SLAVE_ID_MAX)
+    {
+        return false;
+    }
+
+    *id  = (uint8_t)value;
+    *all = false;
+    return true;
+}
+
+static bool parse_float(const char *text, float *value)
+{
+    char *end;
+    *value = strtof(text, &end);
+
+    return end != text && *end == '\0';
+}
+
+// Doc 1 byte hex: "2A" hoac "0x2A"
+static bool parse_hex_byte(const char *text, uint8_t *value)
+{
+    char *end;
+    unsigned long v = strtoul(text, &end, 16);
+
+    if (end == text || *end != '\0' || v > 0xFF)
+    {
+        return false;
+    }
+
+    *value = (uint8_t)v;
+    return true;
+}
+
+
+/* =====================================
+ * DOI GOC / RPM SANG PULSE / PPS
+ * ===================================== */
+
+static esp_err_t servo_convert(
+    uint8_t id,
+    float angle_deg,
+    float speed_rpm,
+    bool absolute,
+    int32_t *pulse,
+    uint32_t *pps
+)
+{
+    double p = (double)angle_deg * SERVO_PULSE_PER_REV / 360.0;
+    double v = (double)speed_rpm * SERVO_PULSE_PER_REV / 60.0;
+
+    // Chay tuong doi 0 pulse la vo nghia, chay tuyet doi ve 0 thi hop le
+    if (fabs(p) > SERVO_MAX_PULSE || (!absolute && fabs(p) < 1.0))
+    {
+        ESP_LOGE(TAG, "ID %u: goc %.2f ngoai pham vi", id, angle_deg);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (v < 1.0 || v > SERVO_MAX_SPEED_PPS)
+    {
+        ESP_LOGE(TAG, "ID %u: toc do %.2f rpm ngoai pham vi (toi da %.0f rpm)",
+                 id, speed_rpm, SERVO_MAX_SPEED_PPS * 60.0 / SERVO_PULSE_PER_REV);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *pulse = (int32_t)lround(p);
+    *pps   = (uint32_t)lround(v);
+
+    return ESP_OK;
+}
+
+static esp_err_t servo_move(uint8_t id, float angle_deg, float speed_rpm, bool absolute)
+{
+    int32_t pulse;
+    uint32_t pps;
+
+    esp_err_t err = servo_convert(id, angle_deg, speed_rpm, absolute, &pulse, &pps);
+
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    ESP_LOGI(TAG, "ID %u: %s %.2f do -> %ld pulse, %.2f rpm -> %lu pps",
+             id, absolute ? "toi" : "them", angle_deg, (long)pulse,
+             speed_rpm, (unsigned long)pps);
+
+    return absolute
+        ? ezservo_move_abs_pos(id, pulse, pps, SERVO_TIMEOUT_MS)
+        : ezservo_move_inc_pos(id, pulse, pps, SERVO_TIMEOUT_MS);
+}
+
+
+/* =====================================
+ * HANDLER CUA TUNG LENH
+ * ===================================== */
+
+// O <id> ON|OFF
+// O <id> ON|OFF
+static esp_err_t cmd_servo(uint8_t id, int argc, char **argv)
+{
+    if (strcasecmp(argv[0], "ON") == 0)
+    {
+        return ezservo_servo_enable(id, true, SERVO_TIMEOUT_MS);
+    }
+
+    if (strcasecmp(argv[0], "OFF") == 0)
+    {
+        return ezservo_servo_enable(id, false, SERVO_TIMEOUT_MS);
+    }
+
+    printf("Tham so phai la ON hoac OFF\n");
+    return ESP_ERR_INVALID_ARG;
+}
+
+// R / A <id> <goc> <rpm>
+static esp_err_t cmd_move(uint8_t id, char **argv, bool absolute)
+{
+    float angle_deg;
+    float speed_rpm;
+
+    if (!parse_float(argv[0], &angle_deg) || !parse_float(argv[1], &speed_rpm))
+    {
+        printf("Goc / toc do khong hop le: %s %s\n", argv[0], argv[1]);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return servo_move(id, angle_deg, speed_rpm, absolute);
+}
+
+static esp_err_t cmd_move_rel(uint8_t id, int argc, char **argv)
+{
+    return cmd_move(id, argv, false);
+}
+
+static esp_err_t cmd_move_abs(uint8_t id, int argc, char **argv)
+{
+    return cmd_move(id, argv, true);
+}
+
+// S <id>
+static esp_err_t cmd_stop(uint8_t id, int argc, char **argv)
+{
+    s_patrol_run = false;
+    return ezservo_move_stop(id, SERVO_TIMEOUT_MS);
+}
+
+// Z <id>
+static esp_err_t cmd_zero(uint8_t id, int argc, char **argv)
+{
+    return ezservo_clear_position(id, SERVO_TIMEOUT_MS);
+}
+// I <id>
+static esp_err_t cmd_io_input(uint8_t id, int argc, char **argv)
+{
+    uint32_t input;
+    esp_err_t err = ezservo_get_io_input(id, &input, SERVO_TIMEOUT_MS);
+    if (err == ESP_OK)
+    {
+        printf("ID %u: IO input = 0x%08lX\n", id, (unsigned long)input);
+    }
+    return err;
+}
+typedef struct
+{
+    uint8_t  id;
+    uint32_t pps;
+    uint8_t  dir;
+} patrol_arg_t;
+static void patrol_task(void *arg)
+{
+    patrol_arg_t a = *(patrol_arg_t *)arg;
+    bool waiting_leave = false;
+    uint32_t leave_bit = 0;
+    int leave_ms = 0;
+    printf("ID %u: tuan tra Limit, cham Home thi dung. Go S %u de dung tay\n",
+           a.id, a.id);
+    esp_err_t err = ezservo_move_to_limit(a.id, a.pps, a.dir, SERVO_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        printf("ID %u: khong chay duoc (Servo OFF / dang dung / Limit ON san?): %s\n",
+               a.id, esp_err_to_name(err));
+        s_patrol_run = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    while (s_patrol_run)
+    {
+        uint32_t input = 0;
+        err = ezservo_get_io_input(a.id, &input, SERVO_TIMEOUT_MS);
+        if (err != ESP_OK)
+        {
+            printf("ID %u: doc IO loi: %s\n", a.id, esp_err_to_name(err));
+            break;
+        }
+        if (input & EZSERVO_IN_ORIGIN)
+        {
+            printf("ID %u: cham Home -> dung\n", a.id);
+            break;
+        }
+        if (waiting_leave)
+        {
+            if ((input & leave_bit) == 0)
+            {
+                waiting_leave = false;
+                leave_ms = 0;
+            }
+            else
+            {
+                leave_ms += LIMIT_POLL_MS;
+                if (leave_ms >= LIMIT_LEAVE_MS)
+                {
+                    printf("ID %u: khong roi khoi Limit, kiem tra NC / parameter 16\n", a.id);
+                    break;
+                }
+            }
+        }
+        else if ((a.dir == EZSERVO_LIMIT_DIR_PLUS) && (input & EZSERVO_IN_LIMIT_PLUS))
+        {
+            printf("ID %u: cham Limit+ -> dao sang Limit-\n", a.id);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            a.dir = EZSERVO_LIMIT_DIR_MINUS;
+
+            esp_err_t rerr = ezservo_move_to_limit(a.id, a.pps, a.dir, SERVO_TIMEOUT_MS);
+            if (rerr != ESP_OK)
+            {
+                printf("ID %u: lenh dao chieu bi driver tu choi: %s -> dung\n",
+                       a.id, esp_err_to_name(rerr));
+                break;
+            }
+
+            waiting_leave = true;
+            leave_bit = EZSERVO_IN_LIMIT_PLUS;
+            leave_ms = 0;
+        }
+        else if ((a.dir == EZSERVO_LIMIT_DIR_MINUS) && (input & EZSERVO_IN_LIMIT_MINUS))
+        {
+            printf("ID %u: cham Limit- -> dao sang Limit+\n", a.id);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            a.dir = EZSERVO_LIMIT_DIR_PLUS;
+
+            esp_err_t rerr = ezservo_move_to_limit(a.id, a.pps, a.dir, SERVO_TIMEOUT_MS);
+            if (rerr != ESP_OK)
+            {
+                printf("ID %u: lenh dao chieu bi driver tu choi: %s -> dung\n",
+                       a.id, esp_err_to_name(rerr));
+                break;
+            }
+
+            waiting_leave = true;
+            leave_bit = EZSERVO_IN_LIMIT_MINUS;
+            leave_ms = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(LIMIT_POLL_MS));
+    }
+    (void)ezservo_move_stop(a.id, SERVO_TIMEOUT_MS);
+    s_patrol_run = false;
+    printf("ID %u: het tuan tra\n", a.id);
+    vTaskDelete(NULL);
+}
+// L <id> +|- <rpm>
+static esp_err_t cmd_limit(uint8_t id, int argc, char **argv)
+{
+    uint8_t dir;
+    if (strcmp(argv[0], "+") == 0)
+    {
+        dir = EZSERVO_LIMIT_DIR_PLUS;
+    }
+    else if (strcmp(argv[0], "-") == 0)
+    {
+        dir = EZSERVO_LIMIT_DIR_MINUS;
+    }
+    else
+    {
+        printf("Chieu phai la + (bat dau ve Limit+) hoac - (ve Limit-)\n");
+        return ESP_ERR_INVALID_ARG;
+    }
+    float speed_rpm;
+    if (!parse_float(argv[1], &speed_rpm))
+    {
+        printf("Toc do khong hop le: %s\n", argv[1]);
+        return ESP_ERR_INVALID_ARG;
+    }
+    int32_t dummy_pulse;
+    uint32_t pps;
+    esp_err_t err = servo_convert(id, 360.0f, speed_rpm, true, &dummy_pulse, &pps);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+    uint32_t input;
+    err = ezservo_get_io_input(id, &input, SERVO_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+    if (input & EZSERVO_IN_ORIGIN)
+    {
+        printf("ID %u: Home dang ON, khong chay\n", id);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_patrol_run)
+    {
+        printf("Dang tuan tra, go S truoc\n");
+        return ESP_ERR_INVALID_STATE;
+    }
+    static patrol_arg_t s_arg;
+    s_arg.id  = id;
+    s_arg.pps = pps;
+    s_arg.dir = dir;
+    s_patrol_run = true;
+    if (xTaskCreate(patrol_task, "patrol", 4096, &s_arg, 5, NULL) != pdPASS)
+    {
+        s_patrol_run = false;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+// Ten tin hieu ngo ra theo bit 0~31 (manual muc 2.2.3)
+static const char *const s_out_bit_name[32] = {
+    "CompareOut", "Inposition", "Alarm",      "Moving",
+    "Acc/Dec",    "ACK",        "END",        "AlarmBlink",
+    "OrgSearchOK","ServoReady", "reserved",   "reserved",
+    "PT Out0",    "PT Out1",    "PT Out2",    "UserOUT0",
+    "UserOUT1",   "UserOUT2",   "UserOUT3",   "UserOUT4",
+    "UserOUT5",   "UserOUT6",   "UserOUT7",   "UserOUT8",
+    "bit24",      "bit25",      "bit26",      "bit27",
+    "bit28",      "bit29",      "bit30",      "bit31",
+};
+
+#define USER_OUT_FIRST_BIT  15
+#define USER_OUT_COUNT      9
+
+// Y <id> <0~8> ON|OFF
+static esp_err_t cmd_set_output(uint8_t id, int argc, char **argv)
+{
+    char *end;
+    long n = strtol(argv[0], &end, 10);
+
+    if (*end != '\0' || n < 0 || n >= USER_OUT_COUNT)
+    {
+        printf("So User OUT phai tu 0 ~ %d\n", USER_OUT_COUNT - 1);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t bit = 1UL << (USER_OUT_FIRST_BIT + n);
+
+    if (strcasecmp(argv[1], "ON") == 0)
+    {
+        return ezservo_set_io_output(id, bit, 0, SERVO_TIMEOUT_MS);
+    }
+
+    if (strcasecmp(argv[1], "OFF") == 0)
+    {
+        return ezservo_set_io_output(id, 0, bit, SERVO_TIMEOUT_MS);
+    }
+
+    printf("Tham so phai la ON hoac OFF\n");
+    return ESP_ERR_INVALID_ARG;
+}
+
+// U <id>
+static esp_err_t cmd_get_output(uint8_t id, int argc, char **argv)
+{
+    uint32_t output;
+
+    esp_err_t err = ezservo_get_io_output(id, &output, SERVO_TIMEOUT_MS);
+
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    printf("ID %u: IO output = 0x%08lX :", id, (unsigned long)output);
+
+    if (output == 0)
+    {
+        printf(" khong co tin hieu nao ON");
+    }
+
+    for (int bit = 0; bit < 32; bit++)
+    {
+        if (output & (1UL << bit))
+        {
+            printf(" %s", s_out_bit_name[bit]);
+        }
+    }
+
+    printf("\n");
+
+    return ESP_OK;
+}
+
+// N <id>
+static esp_err_t cmd_origin(uint8_t id, int argc, char **argv)
+{
+    return ezservo_move_origin(id, SERVO_TIMEOUT_MS);
+}
+
+// Ten alarm theo so doc duoc tu 0x2E GetAlarmType (manual tr. 18)
+static const char *alarm_type_name(uint8_t t)
+{
+    switch (t)
+    {
+        case EZSERVO_ALARM_NONE:              return "Khong co Alarm";
+        case EZSERVO_ALARM_OVER_CURRENT:      return "OverCurrent";
+        case EZSERVO_ALARM_OVER_SPEED:        return "OverSpeed";
+        case EZSERVO_ALARM_STEP_OUT:          return "StepOut";
+        case EZSERVO_ALARM_OVER_LOAD:         return "OverLoad";
+        case EZSERVO_ALARM_OVER_TEMP:         return "OverTemperature";
+        case EZSERVO_ALARM_BACK_EMF:          return "BackEMF";
+        case EZSERVO_ALARM_MOTOR_CONNECT:     return "MotorConnect";
+        case EZSERVO_ALARM_ENCODER_CONNECT:   return "EncoderConnect";
+        case EZSERVO_ALARM_MOTOR_POWER:       return "MotorPower";
+        case EZSERVO_ALARM_INPOSITION:        return "Inposition";
+        case EZSERVO_ALARM_SYSTEM_HALT:       return "SystemHalt";
+        case EZSERVO_ALARM_ROM_DEVICE:        return "ROMdevice";
+        case EZSERVO_ALARM_POSITION_OVERFLOW: return "PositionOverflow";
+        default:                              return "Khong xac dinh";
+    }
+}
+
+// E <id|ALL> - doc loai Alarm (0x2E) roi Reset Alarm (0x2B)
+static esp_err_t cmd_alarm_reset(uint8_t id, int argc, char **argv)
+{
+    uint8_t alarm_type = 0;
+
+    if (ezservo_get_alarm_type(id, &alarm_type, SERVO_TIMEOUT_MS) == ESP_OK)
+    {
+        printf("ID %u: Alarm hien tai = %u (%s)\n", id, alarm_type, alarm_type_name(alarm_type));
+    }
+
+    esp_err_t err = ezservo_alarm_reset(id, SERVO_TIMEOUT_MS);
+
+    if (err == ESP_OK)
+    {
+        printf("ID %u: da gui lenh Reset Alarm (neu nguyen nhan con thi se bao Alarm lai ngay)\n", id);
+    }
+    else
+    {
+        printf("ID %u: Reset Alarm that bai. Theo manual, lenh nay chi chay duoc\n"
+               "       khi Servo dang OFF -> thu O %u OFF roi E %u lai\n", id, id, id);
+    }
+
+    return err;
+}
+
+// T <id> <frame type> [data ...]  - tat ca la so hex
+static esp_err_t cmd_raw(uint8_t id, int argc, char **argv)
+{
+    uint8_t frame_type;
+    uint8_t tx[CMD_MAX_TOKENS];
+    size_t tx_len = 0;
+
+    if (!parse_hex_byte(argv[0], &frame_type))
+    {
+        printf("Frame type khong hop le: %s\n", argv[0]);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (int i = 1; i < argc; i++)
+    {
+        if (!parse_hex_byte(argv[i], &tx[tx_len++]))
+        {
+            printf("Data khong hop le: %s\n", argv[i]);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    uint8_t rx[EZSERVO_FRAME_MAX_DATA_LEN];
+    size_t rx_len = 0;
+
+    esp_err_t err = ezservo_send(id, frame_type, tx, tx_len,
+                                 rx, sizeof(rx), &rx_len, SERVO_TIMEOUT_MS);
+
+    if (err == ESP_OK)
+    {
+        printf("ID %u: frame 0x%02X phan hoi %u byte:", id, frame_type,
+               (unsigned)rx_len);
+
+        for (size_t i = 0; i < rx_len; i++)
+        {
+            printf(" %02X", rx[i]);
+        }
+
+        printf("\n");
+    }
+
+    return err;
+}
+
+static const cmd_entry_t s_commands[] = {
+    { "O", 1, 1,                  cmd_servo,    "Servo ON/OFF",   "O <id|ALL> ON|OFF        Bat / tat servo (0x2A)" },
+    { "R", 2, 2,                  cmd_move_rel, "Quay tuong doi", "R <id|ALL> <goc> <rpm>   Quay them 1 goc (0x35)" },
+    { "A", 2, 2,                  cmd_move_abs, "Quay tuyet doi", "A <id|ALL> <goc> <rpm>   Quay toi goc so voi goc 0 (0x34)" },
+    { "S", 0, 0,                  cmd_stop,     "Dung motor",     "S <id|ALL>               Dung motor (0x31)" },
+    { "Z", 0, 0,                  cmd_zero,     "Dat goc 0",      "Z <id|ALL>               Vi tri hien tai = 0 (0x56)" },
+    { "T", 1, CMD_MAX_TOKENS - 3, cmd_raw,      "Lenh tho",       "T <id> <type> [data..]   Gui lenh bat ky, so hex. vd: T 0 2A 01" },
+    { "I", 0, 0,                  cmd_io_input, "Doc trang thai chân input", "I <id|ALL>               Doc trang thai chân input (0x22)" },
+    { "Y", 2, 2,                  cmd_set_output, "Dat ngo ra",   "Y <id|ALL> <0~8> ON|OFF  Bat/tat User OUT 0~8 (0x20)" },
+    { "U", 0, 0,                  cmd_get_output, "Doc ngo ra",   "U <id|ALL>               Doc trang thai ngo ra (0x23)" },
+    { "N", 0, 0,                  cmd_origin,     "Chay ve goc",   "N <id|ALL>               Chay ve goc (0x33)" },
+    { "L", 2, 2,                  cmd_limit,    "Tuan tra Limit", "L <id> +|- <rpm>         Chay mai, cham Limit dao chieu, cham Home dung" },
+    { "E", 0, 0,                  cmd_alarm_reset, "Reset Alarm", "E <id|ALL>               Doc + Reset Alarm, chi chay khi Servo OFF (0x2E+0x2B)" },
+};o
+
+#define CMD_COUNT  (sizeof(s_commands) / sizeof(s_commands[0]))
+
+
+/* =====================================
+ * MENU
+ * ===================================== */
+
+static void print_menu(void)
+{
+    printf("\n");
+    printf("======================================================================\n");
+    printf("   Ezi-SERVO Plus-R TEST - %d servo (ID: 0 ~ 15, ALL = tat ca)\n", SERVO_COUNT);
+    printf("======================================================================\n");
+
+    for (size_t i = 0; i < CMD_COUNT; i++)
+    {
+        printf("  %s\n", s_commands[i].usage);
+    }
+
+    printf("  G <id> <goc> <rpm> ...   Nhieu servo cung luc, moi servo 1 goc\n");
+    printf("                           vd: G 0 90 60 1 -45 30 2 180 90 3 360 60\n");
+    printf("  H                        Hien menu\n");
+    printf("======================================================================\n");
+    printf("  vd: O 0 ON   O 1 OFF   O ALL ON   R 2 90 60   A 0 0 30   S ALL\n");
+    printf("======================================================================\n");
+}
+
+
+/* =====================================
+ * G - NHIEU SERVO, MOI SERVO 1 GOC
+ *
+ * Kiem tra het tham so truoc, chi gui khi tat ca hop le,
+ * tranh truong hop servo dau da chay ma servo sau bi loi cu phap.
+ * ===================================== */
+
+static void cmd_group(int argc, char **argv)
+{
+    typedef struct
+    {
+        uint8_t  id;
+        int32_t  pulse;
+        uint32_t pps;
+    } move_t;
+
+    int count = argc / 3;
+
+    if (argc < 3 || argc % 3 != 0 || count > SERVO_COUNT)
+    {
+        printf("Sai cu phap. vd: G 0 90 60 1 -45 30\n");
+        return;
+    }
+
+    move_t moves[SERVO_COUNT];
+
+    for (int i = 0; i < count; i++)
+    {
+        bool all;
+        float angle_deg;
+        float speed_rpm;
+
+        if (!parse_target(argv[i * 3], &moves[i].id, &all) || all ||
+            !parse_float(argv[i * 3 + 1], &angle_deg) ||
+            !parse_float(argv[i * 3 + 2], &speed_rpm))
+        {
+            printf("Tham so sai o nhom %d: %s %s %s\n", i + 1,
+                   argv[i * 3], argv[i * 3 + 1], argv[i * 3 + 2]);
+            return;
+        }
+
+        for (int k = 0; k < i; k++)
+        {
+            if (moves[k].id == moves[i].id)
+            {
+                printf("ID %u bi lap lai\n", moves[i].id);
+                return;
+            }
+        }
+
+        if (servo_convert(moves[i].id, angle_deg, speed_rpm, false,
+                          &moves[i].pulse, &moves[i].pps) != ESP_OK)
+        {
+            return;
+        }
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        log_result("Quay tuong doi", moves[i].id,
+                   ezservo_move_inc_pos(moves[i].id, moves[i].pulse,
+                                        moves[i].pps, SERVO_TIMEOUT_MS));
+    }
+}
+
+
+/* =====================================
+ * XU LY 1 DONG LENH
+ * ===================================== */
+
+static const cmd_entry_t *find_command(const char *name)
+{
+    for (size_t i = 0; i < CMD_COUNT; i++)
+    {
+        if (strcasecmp(name, s_commands[i].name) == 0)
+        {
+            return &s_commands[i];
+        }
+    }
+
+    return NULL;
+}
+
+static void handle_command(char *line)
+{
+    char *argv[CMD_MAX_TOKENS];
+    int argc = 0;
+    char *save = NULL;
+
+    for (char *tok = strtok_r(line, " \t", &save);
+         tok != NULL && argc < CMD_MAX_TOKENS;
+         tok = strtok_r(NULL, " \t", &save))
+    {
+        argv[argc++] = tok;
+    }
+
+    if (argc == 0)
+    {
+        return;
+    }
+
+    if (strcasecmp(argv[0], "H") == 0)
+    {
+        print_menu();
+        return;
+    }
+
+    if (strcasecmp(argv[0], "G") == 0)
+    {
+        cmd_group(argc - 1, argv + 1);
+        return;
+    }
+
+    const cmd_entry_t *cmd = find_command(argv[0]);
+
+    if (cmd == NULL)
+    {
+        printf("Lenh khong hop le: %s (go H de xem menu)\n", argv[0]);
+        return;
+    }
+
+    int nargs = argc - 2;
+
+    if (argc < 2 || nargs < cmd->min_args || nargs > cmd->max_args)
+    {
+        printf("Sai cu phap: %s\n", cmd->usage);
+        return;
+    }
+
+    uint8_t id;
+    bool all;
+
+    if (!parse_target(argv[1], &id, &all))
+    {
+        printf("ID khong hop le: %s (0 ~ %d hoac ALL)\n", argv[1], EZSERVO_SLAVE_ID_MAX);
+        return;
+    }
+
+    if (!all)
+    {
+        log_result(cmd->title, id, cmd->handler(id, nargs, argv + 2));
+        return;
+    }
+
+    for (int i = 0; i < SERVO_COUNT; i++)
+    {
+        esp_err_t ret = cmd->handler(s_servo_ids[i], nargs, argv + 2);
+
+        log_result(cmd->title, s_servo_ids[i], ret);
+
+        // Tham so sai thi cac ID sau cung sai, dung luon
+        if (ret == ESP_ERR_INVALID_ARG)
+        {
+            break;
+        }
+    }
+}
+
+
+/* =====================================
+ * DOC 1 DONG TU MONITOR
+ * ===================================== */
+
+/*
+ * Monitor khong tu hien ky tu dang go,
+ * nen ham nay in lai tung ky tu nhan duoc.
+ */
+static void read_line(char *buf, size_t size)
+{
+    size_t len = 0;
+
+    printf("> ");
+    fflush(stdout);
+
+    while (1)
+    {
+        int c = getchar();
+
+        if (c == EOF)
+        {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        if (c == '\r' || c == '\n')
+        {
+            if (len == 0)
+            {
+                continue;
+            }
+
+            buf[len] = '\0';
+            printf("\n");
+            return;
+        }
+
+        // Backspace
+        if ((c == '\b' || c == 0x7F) && len > 0)
+        {
+            len--;
+            printf("\b \b");
+            fflush(stdout);
+            continue;
+        }
+
+        if (isprint(c) && len < size - 1)
+        {
+            buf[len++] = (char)c;
+            putchar(c);
+            fflush(stdout);
+        }
+    }
+}
+
+
+void app_main(void)
+{
+    /* =====================================
+     * 1. CAU HINH RS485
+     * ===================================== */
+
+    rs485_bus_config_t rs485_config = {
+        .uart_port       = UART_NUM_2,
+        .tx_gpio_num     = GPIO_NUM_17,
+        .rx_gpio_num     = GPIO_NUM_16,
+        .de_re_gpio_num  = GPIO_NUM_13,
+        .tx_enable_level = 0,           // LOW = truyen, HIGH (3V3) = nhan
+        .baud_rate       = 115200
+    };
+
+    /* =====================================
+     * 2. KHOI TAO RS485
+     * ===================================== */
+
+    esp_err_t ret = rs485_bus_init(&rs485_config);
+
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Khoi tao RS485 that bai: %s", esp_err_to_name(ret));
+        return;
+    }
+
+    ESP_LOGI(TAG, "Khoi tao RS485 thanh cong");
+
+    /*
+     * Khong tu bat servo khi khoi dong.
+     */
+    print_menu();
+
+    /* =====================================
+     * 3. VONG LAP NHAN LENH
+     * ===================================== */
+
+    char line[CMD_LINE_MAX];
+
+    while (1)
+    {
+        read_line(line, sizeof(line));
+        handle_command(line);
+    }
+}

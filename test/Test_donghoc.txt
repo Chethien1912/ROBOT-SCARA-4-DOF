@@ -1,0 +1,396 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdbool.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_err.h"
+#include "esp_log.h"
+
+#include "rs485_bus.h"
+#include "ezservo_protocol.h"
+#include "robot_fk.h"
+#include "robot_ik.h"
+
+#define RS485_RX_PIN          GPIO_NUM_17
+#define RS485_TX_PIN          GPIO_NUM_16
+#define RS485_CTR_PIN         GPIO_NUM_13
+
+#define RELAY_1               GPIO_NUM_14
+#define RELAY_2               GPIO_NUM_27
+#define RELAY_3               GPIO_NUM_26
+#define RELAY_4               GPIO_NUM_25
+
+#define INPUT_1               GPIO_NUM_32
+#define INPUT_2               GPIO_NUM_33
+#define INPUT_3               GPIO_NUM_34
+#define INPUT_4               GPIO_NUM_35
+#define INPUT_5               GPIO_NUM_36
+#define INPUT_6               GPIO_NUM_39
+
+#define SPI_MOSI_PIN          GPIO_NUM_18
+#define SPI_MISO_PIN          GPIO_NUM_19
+#define SPI_CLK_PIN           GPIO_NUM_23
+#define SPI_CS_PIN            GPIO_NUM_4
+
+#define I2C_SDA_PIN           GPIO_NUM_21
+#define I2C_SCL_PIN           GPIO_NUM_22
+
+#define BUZZER_PIN            GPIO_NUM_12
+
+#define HMI_DWIN_RX_PIN       GPIO_NUM_2
+#define HMI_DWIN_TX_PIN       GPIO_NUM_15
+
+#define SERVO_COUNT           4
+#define SERVO_TIMEOUT_MS      200
+#define SERVO_PULSE_PER_REV   10000
+#define SERVO_MAX_SPEED_PPS   500000
+#define SERVO_MAX_PULSE       134217727
+
+#define ROBOT_L0_MM           276.0
+#define ROBOT_L1_MM           210.0
+#define ROBOT_L2_MM           175.0
+#define ROBOT_L3_MM           100.0
+#define ROBOT_K_MM            0.0
+#define IK_MOVE_RPM           30.0
+
+static const char *TAG = "MAIN";
+
+static double s_joint[SERVO_COUNT];
+static bool s_servo_enabled[SERVO_COUNT];
+
+static const robot_fk_config_t s_robot_config = {
+    .l0 = ROBOT_L0_MM,
+    .l1 = ROBOT_L1_MM,
+    .l2 = ROBOT_L2_MM,
+    .l3 = ROBOT_L3_MM,
+    .k  = ROBOT_K_MM,
+};
+
+/* ---------- Dùng chung ---------- */
+
+static bool next_number(char **text, double *value)
+{
+    char *next = NULL;
+
+    *value = strtod(*text, &next);
+    if (next == *text)
+    {
+        return false;
+    }
+
+    *text = next;
+    return true;
+}
+
+static void command_word(char *line, char *cmd, size_t cmd_size, char **rest)
+{
+    size_t n = 0;
+
+    while (*line == ' ' || *line == '\t')
+    {
+        line++;
+    }
+
+    while (*line != '\0' && *line != ' ' && *line != '\t' &&
+           *line != '\r' && *line != '\n' && (n + 1) < cmd_size)
+    {
+        cmd[n++] = (char)toupper((unsigned char)*line);
+        line++;
+    }
+
+    cmd[n] = '\0';
+    *rest = line;
+}
+
+static bool parse_servo_id(char **text, int *id)
+{
+    double raw_id;
+
+    if (!next_number(text, &raw_id) ||
+        raw_id < 0.0 || raw_id >= SERVO_COUNT ||
+        raw_id != (double)(int)raw_id)
+    {
+        return false;
+    }
+
+    *id = (int)raw_id;
+    return true;
+}
+
+static esp_err_t servo_set_power(int id, bool on)
+{
+    esp_err_t err = ezservo_servo_enable((uint8_t)id, on, SERVO_TIMEOUT_MS);
+
+    if (err != ESP_OK)
+    {
+        printf("ID %d: Servo %s that bai: %s\n",
+               id, on ? "ON" : "OFF", esp_err_to_name(err));
+        return err;
+    }
+
+    s_servo_enabled[id] = on;
+    printf("ID %d: Servo %s\n", id, on ? "ON" : "OFF");
+    return ESP_OK;
+}
+
+static esp_err_t servo_move_abs_deg(int id, double angle_deg, double rpm)
+{
+    double pulse_f = angle_deg * SERVO_PULSE_PER_REV / 360.0;
+    double pps_f = rpm * SERVO_PULSE_PER_REV / 60.0;
+    int32_t pulse;
+    uint32_t pps;
+    esp_err_t err;
+
+    if (!s_servo_enabled[id])
+    {
+        printf("ID %d dang OFF. Go ON %d truoc\n", id, id);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (fabs(pulse_f) > SERVO_MAX_PULSE || pps_f <= 0.0 || pps_f > SERVO_MAX_SPEED_PPS)
+    {
+        printf("ID %d: goc hoac toc do vuot gioi han driver\n", id);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    pulse = (int32_t)lround(pulse_f);
+    pps = (uint32_t)lround(pps_f);
+
+    ESP_LOGI(TAG, "ID %d: toi %.2f do -> %ld pulse, %.2f rpm -> %lu pps",
+             id, angle_deg, (long)pulse, rpm, (unsigned long)pps);
+
+    err = ezservo_move_abs_pos((uint8_t)id, pulse, pps, SERVO_TIMEOUT_MS);
+    if (err != ESP_OK)
+    {
+        printf("ID %d: chay tuyet doi that bai: %s\n", id, esp_err_to_name(err));
+        return err;
+    }
+
+    s_joint[id] = angle_deg;
+    printf("ID %d da nhan lenh toi %.2f do\n", id, angle_deg);
+    return ESP_OK;
+}
+
+/* ---------- I. Động học thuận ---------- */
+
+static void print_fk(void)
+{
+    robot_joint_state_t joint = {
+        .q1 = s_joint[0],
+        .q2 = s_joint[1],
+        .q3 = s_joint[2],
+        .q4 = s_joint[3],
+    };
+    robot_fk_result_t result;
+    esp_err_t err = robot_fk_calculate(&s_robot_config, &joint, &result);
+
+    if (err != ESP_OK)
+    {
+        printf("FK that bai: %s\n", esp_err_to_name(err));
+        return;
+    }
+
+    printf("FK  q1=%.2f do  q2=%.2f do  q3=%.2f  q4=%.2f do\n",
+           joint.q1, joint.q2, joint.q3, joint.q4);
+    printf("    X=%.3f mm  Y=%.3f mm  Z=%.3f mm\n",
+           result.position.x, result.position.y, result.position.z);
+}
+
+static bool rest_is_blank(const char *text)
+{
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n')
+    {
+        text++;
+    }
+
+    return *text == '\0';
+}
+
+static void fk_run_line(char *rest)
+{
+    int count = 0;
+
+    while (!rest_is_blank(rest))
+    {
+        int id;
+        double angle_deg;
+        double rpm;
+
+        if (!parse_servo_id(&rest, &id) ||
+            !next_number(&rest, &angle_deg) ||
+            !next_number(&rest, &rpm) ||
+            rpm <= 0.0)
+        {
+            printf("Moi servo can 3 so: id goc rpm\n");
+            return;
+        }
+
+        (void)servo_move_abs_deg(id, angle_deg, rpm);
+        count++;
+    }
+
+    if (count == 0)
+    {
+        printf("Can: F <id> <goc> <rpm> ...\n");
+        return;
+    }
+
+    print_fk();
+}
+
+/* ---------- II. Động học nghịch ---------- */
+
+static esp_err_t ik_run(double x, double y, double z, double rpm)
+{
+    robot_ik_target_t target = {
+        .x = x,
+        .y = y,
+        .z = z,
+        .phi = 0.0,
+    };
+    robot_joint_state_t joint;
+    const int id_list[3] = { 0, 1, 3 };
+    esp_err_t err = robot_ik_calculate(&s_robot_config, &target, &joint);
+
+    if (err != ESP_OK)
+    {
+        printf("Khong voi toi X=%.1f Y=%.1f Z=%.1f: %s\n",
+               x, y, z, esp_err_to_name(err));
+        return err;
+    }
+
+    printf("IK  X=%.2f  Y=%.2f  Z=%.2f  phi=0\n", x, y, z);
+    printf("    q1=%.2f do  q2=%.2f do  q3=%.2f mm  q4=%.2f do\n",
+           joint.q1, joint.q2, joint.q3, joint.q4);
+
+    for (int i = 0; i < 3; i++)
+    {
+        if (!s_servo_enabled[id_list[i]])
+        {
+            printf("ID %d dang OFF. Go ON %d truoc\n", id_list[i], id_list[i]);
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    err = servo_move_abs_deg(0, joint.q1, rpm);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    err = servo_move_abs_deg(1, joint.q2, rpm);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    err = servo_move_abs_deg(3, joint.q4, rpm);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    printf("q3=%.2f mm chua gui xuong servo 2\n", joint.q3);
+    return ESP_OK;
+}
+
+/* ---------- Một vòng đọc serial ---------- */
+
+static void console_task(void *arg)
+{
+    char line[128];
+
+    (void)arg;
+
+    printf("\nON <id> | OFF <id>\n");
+    printf("F <id> <goc> <rpm> [<id> <goc> <rpm> ...]\n");
+    printf("I <x_mm> <y_mm> <z_mm>\n");
+
+    while (1)
+    {
+        char cmd[8];
+        char *rest;
+        int id;
+
+        printf("> ");
+        fflush(stdout);
+
+        if (fgets(line, sizeof(line), stdin) == NULL)
+        {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        command_word(line, cmd, sizeof(cmd), &rest);
+
+        if (strcmp(cmd, "ON") == 0 || strcmp(cmd, "OFF") == 0)
+        {
+            if (!parse_servo_id(&rest, &id))
+            {
+                printf("Can: ON <id> hoac OFF <id>. Vi du: ON 0\n");
+                continue;
+            }
+
+            (void)servo_set_power(id, strcmp(cmd, "ON") == 0);
+            continue;
+        }
+
+        if (strcmp(cmd, "F") == 0)
+        {
+            fk_run_line(rest);
+            continue;
+        }
+
+        if (strcmp(cmd, "I") == 0)
+        {
+            double x;
+            double y;
+            double z;
+
+            if (!next_number(&rest, &x) ||
+                !next_number(&rest, &y) ||
+                !next_number(&rest, &z))
+            {
+                printf("Can: I <x> <y> <z>. Vi du: I 300 0 100\n");
+                continue;
+            }
+
+            (void)ik_run(x, y, z, IK_MOVE_RPM);
+            continue;
+        }
+
+        printf("Vi du: ON 0 | F 0 90 60 1 90 60 2 10 60 3 90 60 | I 300 0 100\n");
+    }
+}
+
+void app_main(void)
+{
+    rs485_bus_config_t rs485_config = {
+        .uart_port = UART_NUM_2,
+        .tx_gpio_num = RS485_TX_PIN,
+        .rx_gpio_num = RS485_RX_PIN,
+        .de_re_gpio_num = RS485_CTR_PIN,
+        .tx_enable_level = 0,
+        .baud_rate = 9600,
+        .rx_buffer_size = 1024,
+        .tx_buffer_size = 1024,
+        .tx_settle_us = 100,
+        .rx_settle_us = 100,
+    };
+
+    esp_err_t check_init_rs485 = rs485_bus_init(&rs485_config);
+
+    if (check_init_rs485 != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Khoi tao RS485 that bai: %s", esp_err_to_name(check_init_rs485));
+        return;
+    }
+
+    ESP_LOGI(TAG, "Khoi tao RS485 thanh cong");
+    xTaskCreate(console_task, "console", 8192, NULL, 5, NULL);
+}

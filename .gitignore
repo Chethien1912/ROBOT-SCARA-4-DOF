@@ -1,0 +1,31 @@
+# ESP-IDF
+build/
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# Qt / CMake
+GUI/SCARA-ROBOT/build/
+GUI/SCARA-ROBOT/.qtcreator/
+*.user
+CMakeLists.txt.user*
+CMakeCache.txt
+CMakeFiles/
+
+# Editor / index cache
+.cache/
+.clangd
+.vscode/
+GUI/.vscode/
+.qtcreator/
+.idea/
+
+# Tai lieu thuong mai cua nha san xuat FASTECH (ban quyen) - tu tai tu trang chu
+documents/
+*.pdf.md
+
+# File tam
+*.o
+*.bak
+*.swp
+__pycache__/
