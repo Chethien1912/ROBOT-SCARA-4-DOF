@@ -21,7 +21,7 @@ GUI/.vscode/
 .idea/
 
 # Tai lieu thuong mai cua nha san xuat FASTECH (ban quyen) - tu tai tu trang chu
-documents/
+documents/*Manual_Ezi-SERVO*
 *.pdf.md
 
 # File tam

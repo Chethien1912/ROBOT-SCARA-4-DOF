@@ -51,6 +51,38 @@ q4     : -180° .. +180°
 
 Vị trí **Home** (q1 = q2 = q3 = q4 = 0) ứng với `X = 385, Y = 0, Z = 151, Phi = 0`. Đây cũng là **điểm kỳ dị** (q2 = 0, tay duỗi thẳng) của cơ cấu hai khớp quay.
 
+### 1.1 Cơ cấu robot
+
+Mô hình thiết kế trên SolidWorks (đế xanh lá, link 1 đỏ, link 2 và trục Z xanh dương):
+
+![Mô hình SolidWorks](documents/Solidworks.png)
+
+Robot thực tế cùng bo mạch điều khiển:
+
+<img src="documents/Robotscara.png" alt="Robot SCARA thực tế" width="480">
+
+### 1.2 Mạch điều khiển và sơ đồ nguyên lý
+
+Bo mạch điều khiển tự thiết kế (KiCad 10, `SCARA_V1.0`): ESP32-WROOM-32E, nguồn 24 V → 5 V / 3,3 V, 6 ngõ vào số cách ly quang, 4 ngõ ra relay, RS485 cách ly nối driver servo, Ethernet W5500, RTC, buzzer, cổng HMI DWIN.
+
+![Bo mạch điều khiển](documents/PCB.png)
+
+File gốc: [`documents/SCARA_V1.0.pdf`](documents/SCARA_V1.0.pdf) (7 trang). Các trang đã xuất ra ảnh trong `documents/schematic/`:
+
+| Trang | Nội dung | Ảnh |
+|---|---|---|
+| 1/7 | Sơ đồ tổng: ESP32, POWER, DIO, RS485, RTC, Ethernet, giắc HMI | [sheet-1](documents/schematic/sheet-1.png) |
+| 2/7 | ESP32-WROOM-32E, cổng USB-C + CP2102N (nạp code), nút BOOT/RESET, buzzer | [sheet-2](documents/schematic/sheet-2.png) |
+| 3/7 | Nguồn: vào 24 V, module 5 V, LDO 3,3 V riêng cho MCU / RS485 / Ethernet | [sheet-3](documents/schematic/sheet-3.png) |
+| 4/7 | RTC DS3231M + pin CR1220 (I2C) | [sheet-4](documents/schematic/sheet-4.png) |
+| 5/7 | Vào/ra số: 6 opto đầu vào (DI1..6), 4 relay G5NB (DO1..4), bảo vệ varistor/TVS | [sheet-5](documents/schematic/sheet-5.png) |
+| 6/7 | RS485 cách ly (TD301D485H), TVS, GDT, giắc RJ45 nối driver | [sheet-6](documents/schematic/sheet-6.png) |
+| 7/7 | Ethernet W5500 (SPI) + RJ45 | [sheet-7](documents/schematic/sheet-7.png) |
+
+Trang tổng (1/7):
+
+![Sơ đồ nguyên lý tổng](documents/schematic/sheet-1.png)
+
 ---
 
 ## 2. Kiến trúc hệ thống
@@ -78,43 +110,23 @@ Lệnh text (`O R A S X Z J F K Q ...` gõ trên monitor) và lệnh JSON **dùn
 
 ```
 DRIVER_SERVO_CODE/
-├── CMakeLists.txt                 # Project ESP-IDF
-├── sdkconfig                      # Cấu hình ESP-IDF
-├── main/                          # Ứng dụng firmware
-│   ├── main.c                     # Khởi tạo, bảng lệnh text, FK/IK/Home/jog, relay, an toàn
-│   ├── robot_ctrl.h               # Các hàm robot dùng chung (main.c → json_api.c, traj_exec.c)
-│   ├── json_api.c / .h            # Giao thức JSON giữa Qt và ESP32 (bảng lệnh + sự kiện)
-│   ├── traj_exec.c / .h           # Thực thi quỹ đạo bậc 5: kiểm tra trước, task, state machine
-│   └── test_host/                 # Test traj_exec.c trên máy tính (driver giả, đồng hồ ảo)
+├── main/                    # Firmware: main.c (lệnh text, FK/IK, Home, jog, relay, an toàn),
+│   │                        #   json_api.c (giao thức JSON), traj_exec.c (chạy quỹ đạo), robot_ctrl.h
+│   └── test_host/           # Test traj_exec trên PC (driver giả)
 ├── components/
-│   ├── rs485_bus/                 # Điều khiển UART RS485 (DE/RE, gửi/nhận)
-│   ├── ezservo_protocol/          # Giao thức Ezi-SERVO: frame, CRC, lệnh chuyển động,
-│   │                              #   parameter, trạng thái, servo ON/OFF, transport có mutex
-│   ├── foward_kinematic/          # Động học thuận (robot_fk)
-│   ├── inverse_kinematic/         # Động học nghịch (robot_ik), giới hạn khớp
-│   └── trajectory/                # Toán quỹ đạo bậc 5 + kiểm tra (không phụ thuộc phần cứng)
-│       └── test_host/             # Test toán trên máy tính (gcc, không cần ESP-IDF)
-├── GUI/SCARA-ROBOT/               # Ứng dụng Qt6
-│   ├── main.cpp                   # Khởi động ứng dụng
-│   ├── mainwindow.cpp/.h/.ui      # Giao diện chính (stackedWidget: Home, View, Warning, Setting)
-│   ├── robotclient.cpp/.h         # Giao tiếp JSON qua cổng nối tiếp (seq, timeout, sự kiện, log)
-│   ├── scaraview.cpp/.h           # Mô hình robot 3D (Qt3D) cập nhật theo q1..q4
-│   ├── scara_kin.h                # Hằng số hình học/giới hạn chỉ để VẼ 3D và đặt khoảng slider
-│   ├── dialog.cpp/.h/.ui          # Hộp thoại phụ
-│   ├── Resources.qrc + *.png      # Icon, logo, ảnh
-│   └── tests/                     # Test hồi quy Qt (giả ESP32 qua pseudo-terminal)
-├── tests/test_servo_confirm.py    # Test hàm xác nhận trạng thái servo (firmware) với driver giả
-└── test/                          # Kịch bản lệnh text dùng để thử nghiệm (Demo1..4, Test_donghoc...)
+│   ├── rs485_bus/           # UART2 RS485 (DE/RE)
+│   ├── ezservo_protocol/    # Frame, CRC, lệnh Ezi-SERVO (0x34, 0x3A, 0x40, 0x53...), mutex bus
+│   ├── foward_kinematic/    # Động học thuận
+│   ├── inverse_kinematic/   # Động học nghịch + giới hạn khớp
+│   └── trajectory/          # Toán quỹ đạo bậc 5 (+ test_host/)
+├── GUI/SCARA-ROBOT/         # Ứng dụng Qt6: mainwindow, robotclient (JSON/serial),
+│                            #   scaraview (3D), scara_kin.h, dialog, tests/
+├── documents/               # Sơ đồ nguyên lý (SCARA_V1.0.pdf, schematic/), ảnh PCB, SolidWorks, robot
+├── tests/                   # Test hàm xác nhận trạng thái servo (Python)
+├── test/                    # Kịch bản lệnh text để thử (Demo1..4, ...)
+├── CMakeLists.txt, sdkconfig
+└── README.md
 ```
-
-### Các component firmware
-
-| Component | Vai trò |
-|---|---|
-| `rs485_bus` | Khởi tạo UART2, điều khiển chân DE/RE, ghi/đọc có timeout. |
-| `ezservo_protocol` | Gom/tách frame (header, CRC, tail), các lệnh: servo ON/OFF, `0x34` PositionAbs, `0x3A` VelocityOverride, `0x31/0x32` stop/E-stop, `0x40` AxisStatus, `0x53` GetActualPos, đọc/ghi parameter. Giao dịch RS485 được bảo vệ bằng mutex. |
-| `foward_kinematic` / `inverse_kinematic` | FK/IK của SCARA 4 trục, tối đa hai nhánh nghiệm, kiểm tra giới hạn khớp. |
-| `trajectory` | Đa thức bậc 5, đoạn thẳng Cartesian, đoạn nội suy khớp, IK bám nhánh liên tục, quy đổi khớp → trục servo → pulse, kiểm tra toàn đoạn. |
 
 ---
 
@@ -227,7 +239,7 @@ Thư mục `test/` chứa các kịch bản lệnh text để dán vào monitor 
 - Lỗi `0x85` (driver từ chối `0x3A`) từng xảy ra ngay sau `0x34`; manual không nêu điều kiện từ chối. Firmware hiện chờ một khoảng theo Axis Acc Time trước khi override, hiệu quả đang theo dõi thêm.
 - Ứng dụng Qt chưa có nút cho `traj_start` / `go_home` (firmware đã có lệnh JSON tương ứng).
 - `GUI/SCARA-ROBOT/scara_kin.h` chỉ dùng để vẽ 3D và đặt khoảng slider; một số hằng (ví dụ `l3`, `k`, `q3Min`) có thể chưa trùng giá trị của firmware (`L3 = 47`, `K = 76`, `q3 ∈ [-151, 0]`). Khi kết nối, giới hạn khớp của ESP32 ghi đè phần giới hạn.
-- Dự án không có repo git trước đây; tài liệu hãng (PDF manual Ezi-SERVO Plus-R) không đưa vào repo vì bản quyền, hãy tải từ trang chủ FASTECH.
+- Dự án không có repo git trước đây; manual Ezi-SERVO Plus-R của FASTECH (PDF) không đưa vào repo vì bản quyền, hãy tải từ trang chủ FASTECH.
 
 ---
 
