@@ -5,12 +5,11 @@ Hệ thống điều khiển robot **SCARA 4 bậc tự do** (2 khớp quay + 1 
 - **Firmware ESP32** (ESP-IDF v5.5.4, FreeRTOS) điều khiển **4 servo FASTECH Ezi-SERVO Plus-R** qua **RS485**.
 - **Ứng dụng Qt6** (`GUI/SCARA-ROBOT`) làm giao diện điều khiển và giám sát, nói chuyện với ESP32 bằng **JSON qua cổng nối tiếp**.
 
-Nguyên tắc thiết kế: **mọi logic robot nằm ở ESP32** (quy đổi tỷ số truyền, động học thuận/nghịch, giới hạn khớp, tìm Home, quy hoạch quỹ đạo). Qt chỉ gửi lệnh và hiển thị kết quả ESP32 trả về.
+> ⚠️ **Dự án đang trong quá trình triển khai.** Phần cứng, firmware và giao diện vẫn đang được hoàn thiện và thử nghiệm trên robot thật; một số chức năng (đặc biệt chạy quỹ đạo) chưa được xác minh đầy đủ. Xem mục [Hạn chế đã biết](#hạn-chế-đã-biết) trước khi chạy.
 
-> Trạng thái dự án: đang phát triển và thử nghiệm trên robot thật. Xem mục [Hạn chế đã biết](#hạn-chế-đã-biết) trước khi chạy quỹ đạo.
+**Video demo:** [DIY SCARA ROBOT 4 DOF (YouTube)](https://www.youtube.com/shorts/iUrWXJncbzM)
 
 ---
-
 ## 1. Tổng quan phần cứng
 
 | Thành phần | Chi tiết |
@@ -31,25 +30,6 @@ Quy ước khớp ↔ driver:
 | q3 | ID3 | tịnh tiến (vít me 20 mm/vòng) | mm |
 | q4 | ID4 | quay định hướng đầu công tác | độ |
 
-- Servo 1 và servo 2 **ngược dấu** so với quy ước tay: `servo = hand × {-1, -1, +1, +1}`.
-- Servo 2 phụ thuộc link 1: **góc gửi servo 2 = q1 + q2** (đã nhân dấu).
-- Xung/vòng = 10000 (phải trùng parameter 0 trên driver). Tỷ số truyền từng khớp đặt trong `main/main.c` (`GEAR_RATIO_Q1..Q4`).
-
-Hình học robot (mm), dùng chung cho FK/IK (`main/main.c`):
-
-```
-L0 = 274 (đế → khớp 1)   L1 = 210   L2 = 175   L3 = 47   K = 76
-```
-
-Giới hạn khớp (`components/inverse_kinematic/include/robot_ik.h`):
-
-```
-q1, q2 : -130° .. +130°
-q3     : -151 mm .. 0 mm
-q4     : -180° .. +180°
-```
-
-Vị trí **Home** (q1 = q2 = q3 = q4 = 0) ứng với `X = 385, Y = 0, Z = 151, Phi = 0`. Đây cũng là **điểm kỳ dị** (q2 = 0, tay duỗi thẳng) của cơ cấu hai khớp quay.
 
 ### 1.1 Cơ cấu robot
 
@@ -150,8 +130,6 @@ Mỗi yêu cầu/phản hồi là **một dòng JSON** kết thúc bằng `\n`. 
 
 Các lệnh: `ping`, `start`, `servo`, `move_joint`, `move_xyz`, `stop`, `estop`, `home`, `jog`, `set_zero`, `alarm_reset`, `relay`, `io_input`, `status`, `fk`, `go_home`, `traj_start`, `traj_status`. Chi tiết tham số và mã lỗi nằm ở đầu file `main/json_api.c`.
 
-Cổng an toàn: chưa gửi `start` thì mọi lệnh chuyển động bị từ chối (`not_started`). `estop` dừng khẩn cấp và khóa lại cho đến khi `start` lại.
-
 ### 4.3 Quy hoạch quỹ đạo Cartesian bậc 5
 
 Quy trình: `vị trí thực → P1 (T1) → dừng → P2 (T2) → dừng`. Công thức dùng chung cho x, y, z, phi:
@@ -162,14 +140,6 @@ P(t)   = P0 + s(t)·(P1 − P0)
 ```
 
 Chuỗi biến đổi: `Cartesian → IK (bám nhánh) → khớp → trục servo (nhân dấu, servo2 = q1+q2) → pulse → vận tốc pulse → driver`.
-
-**Kiểm tra trước khi chạy** (`Q C` chỉ kiểm tra, không gửi lệnh chuyển động): lấy mẫu toàn đoạn, kiểm tra nghiệm IK, giới hạn khớp, nhánh nghiệm, điểm kỳ dị, bước nhảy khớp, giới hạn pulse, tốc độ và gia tốc theo parameter thật của driver (Axis Max Speed, Acc/Dec Time), số lần đảo chiều, và chu kỳ cần thiết theo thời gian bus RS485 đo được. Khi quá nhanh, firmware **gợi ý T tối thiểu nhưng không tự đổi T của người dùng**.
-
-**Thực thi** (`traj_exec.c`, task riêng): mỗi chặng đơn điệu gửi `0x34` một lần, sau đó mỗi chu kỳ đọc vị trí thực `0x53` và gửi `0x3A` theo vận tốc tham chiếu cộng bù sai số. Có máy trạng thái từng trục (`IDLE / STARTING / RUNNING / ARRIVED`), phát hiện motor dừng sớm, xử lý driver từ chối `0x85`, giám sát sai số bám từng trục và sai số Cartesian (FK từ encoder), dừng khi alarm/limit/mất kết nối/trễ chu kỳ. Hoàn thành chỉ khi vị trí thực đến đích và motor không còn MOTIONING.
-
-**Thoát điểm kỳ dị (Home)**: nếu robot đang ở gần q2 = 0 thì đoạn "hiện tại → P1" được thay bằng nội suy bậc 5 trong không gian khớp, sau đó mới chạy đoạn thẳng Cartesian. Kiểm tra kỳ dị không bị tắt: đoạn khớp chỉ được kỳ dị ở đầu đoạn và phải kết thúc ở cấu hình không kỳ dị.
-
-**Nhật ký chẩn đoán**: không in trong lúc chạy (tránh làm trễ RS485). Sau khi chạy xong in tổng kết và các sự kiện (driver từ chối, motor dừng sớm...). `Q LOG` in thêm CSV từng chu kỳ (`ref`, `act`, `cmd` mỗi trục và sai số Cartesian).
 
 ---
 
@@ -232,17 +202,6 @@ Thư mục `test/` chứa các kịch bản lệnh text để dán vào monitor 
 
 ---
 
-## 8. Hạn chế đã biết
-
-- **Quỹ đạo chưa được xác minh đầy đủ trên phần cứng.** Cơ chế `0x34 + 0x3A` chỉ điều khiển tốc độ, driver tự tăng/giảm tốc theo Acc/Dec Time, bốn servo nhận lệnh tuần tự qua RS485. Không có bằng chứng về đồng bộ chính xác giữa các trục. Các hằng an toàn (`TRAJ_FEEDBACK_KP`, `TRAJ_TRACK_ABORT`, `TRAJ_CART_ABORT_MM`...) trong `traj_exec.h` là giá trị bảo thủ chưa chỉnh trên robot thật.
-- Khi chạy thật với tốc độ đỉnh lớn của ID1, đã quan sát ID1 bám chậm hơn lệnh và quỹ đạo bị dừng bởi giới hạn sai số. Nguyên nhân chưa xác định; nên bắt đầu với T lớn và dùng `Q LOG` để phân tích.
-- Lỗi `0x85` (driver từ chối `0x3A`) từng xảy ra ngay sau `0x34`; manual không nêu điều kiện từ chối. Firmware hiện chờ một khoảng theo Axis Acc Time trước khi override, hiệu quả đang theo dõi thêm.
-- Ứng dụng Qt chưa có nút cho `traj_start` / `go_home` (firmware đã có lệnh JSON tương ứng).
-- `GUI/SCARA-ROBOT/scara_kin.h` chỉ dùng để vẽ 3D và đặt khoảng slider; một số hằng (ví dụ `l3`, `k`, `q3Min`) có thể chưa trùng giá trị của firmware (`L3 = 47`, `K = 76`, `q3 ∈ [-151, 0]`). Khi kết nối, giới hạn khớp của ESP32 ghi đè phần giới hạn.
-- Dự án không có repo git trước đây; manual Ezi-SERVO Plus-R của FASTECH (PDF) không đưa vào repo vì bản quyền, hãy tải từ trang chủ FASTECH.
-
----
-
-## 9. Tài liệu tham khảo
+## 8. Tài liệu tham khảo
 
 - FASTECH, *Ezi-SERVO Plus-R* — User Manual (Text), Communication Function, User Program (GUI), Position Table (ver4).
