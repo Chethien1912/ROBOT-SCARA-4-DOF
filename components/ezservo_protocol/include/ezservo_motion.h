@@ -24,6 +24,25 @@ esp_err_t ezservo_move_abs_pos(
 );
 
 /**
+ * @brief Chạy tuyệt đối có thời gian tăng/giảm tốc tùy chọn (Frame type 0x80)
+ *
+ * Giống ezservo_move_abs_pos nhưng thời gian tăng tốc / giảm tốc [ms] lấy
+ * từ tham số của lệnh thay vì Axis Acc/Dec Time lưu trong driver.
+ *
+ * @param acc_ms  1 ~ 9999. Giới hạn trên còn phụ thuộc tốc độ (manual Text,
+ *                parameter 3), vd 10000 pps -> tối đa 356 ms.
+ * @param dec_ms  1 ~ 9999, giống acc_ms
+ */
+esp_err_t ezservo_move_abs_pos_ex(
+    uint8_t slave_id,
+    int32_t abs_pos,
+    uint32_t speed_pps,
+    uint16_t acc_ms,
+    uint16_t dec_ms,
+    uint32_t timeout_ms
+);
+
+/**
  * @brief Chạy tương đối (Frame type 0x35)
  *
  * @param slave_id   Địa chỉ driver

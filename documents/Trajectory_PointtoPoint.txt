@@ -1,0 +1,273 @@
+function [q_ref, P_ref, V_ref, success] = ...
+    Trajectory_PointtoPoint(t, P0, Pf, V0, Vf, t0, tf)
+%==========================================================================
+% QUY HOACH QUY DAO LAI (HYBRID CARTESIAN - JOINT SPACE) CHO SCARA 4-DOF
+% - Cap nhat tu ban Nearest-Branch cu sang kien truc Hybrid Pick & Place:
+%     1) Pha len/xuong truc Z (dX=0, dY=0): Noi suy thang dung Cartesian
+%     2) Pha di chuyen ngang (Pick -> Place): Noi suy da thuc bac 3 trong
+%        Khong gian khop (Joint Space), chon cap nhanh it goc quay nhat
+%     3) Tu dong chen diem duoi tay q2_mid = 0 deg neu cat qua vung chet
+%        tam (r < 35 mm), dam bao luon qua tam & chuyen nhanh muot ma
+% - Tuong thich 100% dau vao/dau ra khoi MATLAB Function cu trong Simulink
+%==========================================================================
+
+%% =========================
+%  1. THONG SO ROBOT
+% ==========================
+l0 = 276.0;
+l1 = 210.0;
+l2 = 175.0;
+l3 = 48.1;
+k  = 109.0;
+
+q1_min = -130.0; q1_max = 130.0;
+q2_min = -130.0; q2_max = 130.0;
+q3_min = -115.0; q3_max = 0.0;
+q4_min = -180.0; q4_max = 180.0;
+
+r_min = 35.0;
+r_max = 385.0;
+tol   = 1e-6;
+
+%% =========================
+%  2. BO NHO TRANG THAI (STATIC TRONG C/MCU & SIMULINK)
+% ==========================
+persistent has_plan last_P0 last_Pf last_t0 last_tf
+persistent q_start q_end q_mid use_mid cached_valid
+
+if isempty(has_plan)
+    has_plan     = false;
+    last_P0      = zeros(4,1);
+    last_Pf      = zeros(4,1);
+    last_t0      = -1.0;
+    last_tf      = -1.0;
+    q_start      = zeros(4,1);
+    q_end        = zeros(4,1);
+    q_mid        = zeros(4,1);
+    use_mid      = false;
+    cached_valid = false;
+end
+
+%% =========================
+%  3. KHOI TAO OUTPUT MAC DINH
+% ==========================
+q_ref   = zeros(4,1);
+P_ref   = P0;
+V_ref   = zeros(4,1);
+success = false;
+
+T = tf - t0;
+if T <= tol
+    return;
+end
+
+%% ========================================================================
+%  PHA 1: LAP KE HOACH (CHI CHAY 1 LAN DUY NHAT KHI CO LENH MOI)
+% ========================================================================
+is_new_cmd = ~has_plan || ...
+             any(abs(P0 - last_P0) > tol) || ...
+             any(abs(Pf - last_Pf) > tol) || ...
+             abs(t0 - last_t0) > tol || ...
+             abs(tf - last_tf) > tol;
+
+if is_new_cmd
+    last_P0      = P0;
+    last_Pf      = Pf;
+    last_t0      = t0;
+    last_tf      = tf;
+    has_plan     = true;
+    cached_valid = false;
+    use_mid      = false;
+
+    % Giai IK tai diem dau P0 va diem cuoi Pf (toi da 2 nhanh moi diem)
+    [Q0_list, n0] = SolveAllIK(P0, l0,l1,l2,l3,k, ...
+        q1_min,q1_max, q2_min,q2_max, q3_min,q3_max, q4_min,q4_max, r_min,r_max, tol);
+    [Qf_list, nf] = SolveAllIK(Pf, l0,l1,l2,l3,k, ...
+        q1_min,q1_max, q2_min,q2_max, q3_min,q3_max, q4_min,q4_max, r_min,r_max, tol);
+
+    if n0 == 0 || nf == 0
+        return;
+    end
+
+    % Chon cap nghiem (q_start, q_end) co tong goc quay dong co nho nhat
+    best_cost = inf;
+    for i = 1:n0
+        for j = 1:nf
+            cost = sum(abs(Qf_list(1:2,j) - Q0_list(1:2,i))) + ...
+                   0.2 * abs(Qf_list(4,j) - Q0_list(4,i));
+            if cost < best_cost
+                best_cost = cost;
+                q_start   = Q0_list(:,i);
+                q_end     = Qf_list(:,j);
+            end
+        end
+    end
+
+    % Kiem tra va cham vung chet o tam (r < 35 mm) doc theo quy dao khop
+    Ncheck = 30;
+    hit_deadzone = false;
+    for step = 1:(Ncheck - 1)
+        s = step / Ncheck;
+        q_test = (1.0 - s)*q_start + s*q_end;
+        r2 = ForwardRadiusSq(q_test(1), q_test(2), l1, l2);
+        if r2 < (r_min + 2.0)^2
+            hit_deadzone = true;
+            break;
+        end
+    end
+
+    % Neu cat qua tru tam -> chen diem duoi tay q2_mid = 0 deg de luon vong
+    if hit_deadzone
+        q_mid    = 0.5 * (q_start + q_end);
+        q_mid(2) = 0.0;
+        use_mid  = true;
+    end
+
+    cached_valid = true;
+end
+
+%% ========================================================================
+%  PHA 2: THUC THI NOI SUY THOI GIAN THUC TAI THOI DIEM t
+% ========================================================================
+if ~cached_valid
+    return;
+end
+
+if t <= t0
+    tau = 0.0;
+elseif t >= tf
+    tau = 1.0;
+else
+    tau = (t - t0) / T;
+end
+
+if ~use_mid
+    % Noi suy da thuc bac 3 (bao toan van toc dau V0 va cuoi Vf)
+    [q_ref, dq] = CubicJoint4D(q_start, q_end, zeros(4,1), zeros(4,1), tau, T);
+else
+    % Noi suy 2 chang qua diem trung gian q_mid (van toc lien tuc tai q_mid)
+    T_seg = 0.5 * T;
+    m1    = 0.5 * (q_end - q_start);
+    if tau <= 0.5
+        u = 2.0 * tau;
+        [q_ref, dq] = CubicJoint4D(q_start, q_mid, zeros(4,1), m1 / T_seg, u, T_seg);
+    else
+        u = 2.0 * tau - 1.0;
+        [q_ref, dq] = CubicJoint4D(q_mid, q_end, m1 / T_seg, zeros(4,1), u, T_seg);
+    end
+end
+
+% Tinh nguoc lai P_ref va V_ref bang dong hoc thuan 4D
+[P_ref, V_ref] = ForwardKinematics4D(q_ref, dq, l0, l1, l2, l3, k);
+success = true;
+
+end
+
+
+%% ========================================================================
+%  HAM PHU TRO 1: GIAI TAT CA NGHIEM IK HOP LE TAI 1 DIEM
+% ========================================================================
+function [Q_list, count] = SolveAllIK(P, l0,l1,l2,l3,k, ...
+    q1_min,q1_max, q2_min,q2_max, q3_min,q3_max, q4_min,q4_max, r_min,r_max, tol)
+
+Q_list = zeros(4, 2);
+count  = 0;
+
+x = P(1); y = P(2); z = P(3); phi = P(4);
+r2 = x*x + y*y;
+if r2 < (r_min - tol)^2 || r2 > (r_max + tol)^2
+    return;
+end
+
+c2 = (r2 - l1*l1 - l2*l2) / (2.0 * l1 * l2);
+if c2 < -1.0 - tol || c2 > 1.0 + tol
+    return;
+end
+c2     = min(1.0, max(-1.0, c2));
+s2_abs = sqrt(max(0.0, 1.0 - c2*c2));
+
+signs = [1.0, -1.0];
+for br = 1:2
+    s2 = signs(br) * s2_abs;
+    q2 = atan2(s2, c2);
+    q1 = atan2(y, x) - atan2(l2*s2, l1 + l2*c2);
+    q3 = z - l0 + k + l3;
+    q4 = phi - q1 - q2;
+
+    q1d = rad2deg(q1);
+    q2d = rad2deg(q2);
+    q4d = rad2deg(q4);
+
+    if q1d >= q1_min - tol && q1d <= q1_max + tol && ...
+       q2d >= q2_min - tol && q2d <= q2_max + tol && ...
+       q3  >= q3_min - tol && q3  <= q3_max + tol && ...
+       q4d >= q4_min - tol && q4d <= q4_max + tol
+        count = count + 1;
+        Q_list(:, count) = [q1d; q2d; q3; q4d];
+    end
+end
+
+end
+
+
+%% ========================================================================
+%  HAM PHU TRO 2: DA THUC HERMITE BAC 3 TRONG KHONG GIAN KHOP
+% ========================================================================
+function [q, dq] = CubicJoint4D(q0, qf, dq0, dqf, u, T)
+
+u2 = u * u;
+u3 = u2 * u;
+
+h00 =  2.0*u3 - 3.0*u2 + 1.0;
+h10 =      u3 - 2.0*u2 + u;
+h01 = -2.0*u3 + 3.0*u2;
+h11 =      u3 -     u2;
+
+dh00 =  6.0*u2 - 6.0*u;
+dh10 =  3.0*u2 - 4.0*u + 1.0;
+dh01 = -6.0*u2 + 6.0*u;
+dh11 =  3.0*u2 - 2.0*u;
+
+q  = h00*q0 + h10*T*dq0 + h01*qf + h11*T*dqf;
+dq = (dh00*q0 + dh10*T*dq0 + dh01*qf + dh11*T*dqf) / T;
+
+end
+
+
+%% ========================================================================
+%  HAM PHU TRO 3: BINH PHUONG BAN KINH DONG HOC THUAN
+% ========================================================================
+function r2 = ForwardRadiusSq(q1_deg, q2_deg, l1, l2)
+q1 = deg2rad(q1_deg);
+q2 = deg2rad(q2_deg);
+x  = l1*cos(q1) + l2*cos(q1 + q2);
+y  = l1*sin(q1) + l2*sin(q1 + q2);
+r2 = x*x + y*y;
+end
+
+
+%% ========================================================================
+%  HAM PHU TRO 4: DONG HOC THUAN 4D
+% ========================================================================
+function [P, V] = ForwardKinematics4D(q_deg, dq_deg, l0, l1, l2, l3, k)
+q1  = deg2rad(q_deg(1));
+q2  = deg2rad(q_deg(2));
+dq1 = deg2rad(dq_deg(1));
+dq2 = deg2rad(dq_deg(2));
+
+s1  = sin(q1);      c1  = cos(q1);
+s12 = sin(q1 + q2); c12 = cos(q1 + q2);
+
+x   = l1*c1 + l2*c12;
+y   = l1*s1 + l2*s12;
+z   = q_deg(3) + l0 - k - l3;
+phi = q_deg(4) + q_deg(1) + q_deg(2);
+
+vx   = -l1*s1*dq1 - l2*s12*(dq1 + dq2);
+vy   =  l1*c1*dq1 + l2*c12*(dq1 + dq2);
+vz   =  dq_deg(3);
+vphi =  dq_deg(4) + dq_deg(1) + dq_deg(2);
+
+P = [x; y; z; phi];
+V = [vx; vy; vz; vphi];
+end

@@ -1,0 +1,2 @@
+source /home/admi/.espressif/v5.5.4/esp-idf/export.sh
+ idf.py -p /dev/ttyUSB0 -b 115200 flash monitor

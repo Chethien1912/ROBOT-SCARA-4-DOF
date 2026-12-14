@@ -1,0 +1,13 @@
+flowchart TD
+    A([Bắt đầu]) --> B[Khởi tạo giao tiếp, I/O và bộ chạy quỹ đạo]
+    B --> C[/Nhận dòng lệnh/]
+    C --> D[Phân tích và kiểm tra lệnh]
+    D --> E{Lệnh hợp lệ và được phép?}
+    E -->|Không| F[Từ chối lệnh]
+    E -->|Có| G{Lệnh dừng khẩn?}
+    G -->|Có| H[Dừng khẩn servo và hủy tác vụ liên quan]
+    G -->|Không| I[[Thực hiện chức năng tương ứng]]
+    F --> J[/Hiển thị kết quả và lỗi/]
+    H --> J
+    I --> J
+    J --> C

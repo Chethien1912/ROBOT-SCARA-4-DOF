@@ -1,0 +1,11 @@
+flowchart TD
+    A([Bắt đầu]) --> B[Khởi tạo hệ thống]
+    B --> C[/Nhận lệnh điều khiển/]
+    C --> D{Chức năng được chọn?}
+    D -->|Trực tiếp| E[[Servo / Home / Jog / Dừng]]
+    D -->|Chuyển động| F[[Khớp / tọa độ / PTP / SEQ]]
+    D -->|I/O và tiện ích| G[[Relay / Trạng thái / Menu]]
+    E --> H[/Hiển thị kết quả và trạng thái/]
+    F --> H
+    G --> H
+    H --> C

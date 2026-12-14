@@ -15,11 +15,8 @@
  * E [13] LENH THO            - T [14] BANG LENH           - s_commands[] [15]
  * MENU                - print_menu [16] LENH NHOM           - G [17] XU LY DONG
  * LENH     - find_command, handle_command [18] DOC DONG TU MONITOR - read_line
- *   [18b] HAM MO CUA CHO json_api.c (robot_home, robot_fk_get, ...)
+ *   [16b] VE GOC 0           - GH [rpm]
  *   [19] app_main
- *
- * GIAO TIEP JSON (Qt): dong bat dau '{' -> json_api.c (xem dau file do).
- * Cac ham dung chung khai bao trong robot_ctrl.h.
  *
  * LUONG CHAY CHUNG:
  *   app_main -> read_line -> handle_command -> (H / X / G / F / bang lenh)
@@ -35,6 +32,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,8 +48,6 @@
 #include "esp_log.h"
 
 #include "ezservo_protocol.h"
-#include "json_api.h"
-#include "robot_ctrl.h"
 #include "robot_fk.h"
 #include "robot_ik.h"
 #include "rs485_bus.h"
@@ -68,34 +64,27 @@ static const char *TAG = "MAIN";
 
 // Danh sach ID cua 4 driver (dat bang cong tac xoay tren driver).
 // ID1=q1, ID2=q2, ID3=q3 (tinh tien), ID4=q4. Dung cho "ALL", X, F.
-// SERVO_COUNT, SERVO_TIMEOUT_MS (200 ms) nam trong robot_ctrl.h (dung chung
-// voi json_api.c).
-const uint8_t s_servo_ids[SERVO_COUNT] = {1, 2, 3, 4};
+#define SERVO_COUNT 4
+#define SERVO_TIMEOUT_MS 200
+static const uint8_t s_servo_ids[SERVO_COUNT] = {1, 2, 3, 4};
 
 #define SERVO_PULSE_PER_REV                                                    \
   10000 // Phai trung voi tham so 0 tren driver (xem trong GUI)// mặc định là 9:
         // 10000 xung/vòng
-#define SERVO_MAX_SPEED_PPS 500000      // Gioi han toc do (manual tr. 31)
-#define SERVO_MAX_PULSE ROBOT_MAX_PULSE // Gioi han vi tri (manual tr. 31)
+#define SERVO_MAX_SPEED_PPS 500000 // Gioi han toc do (manual tr. 31)
+#define SERVO_MAX_PULSE 134217727  // Gioi han vi tri [pulse] (manual tr. 31)
 
 /* ---- 2.2 Dong lenh nhap tu monitor ---- */
 
-#define CMD_LINE_MAX 512 // Do dai toi da 1 dong lenh (du cho 1 dong JSON)
-#define CMD_MAX_TOKENS 16
+#define CMD_LINE_MAX 512  // Do dai toi da 1 dong lenh monitor
+#define CMD_MAX_TOKENS 80 // SEQ: 3 + 4 so/diem, toi da 15 diem
 
 /* ---- 2.3 Tim Home (lenh N) ---- */
 
 #define LIMIT_POLL_MS 50    // Chu ky doc IO input trong home_task
 #define LIMIT_LEAVE_MS 5000 // Qua thoi gian nay ma chua roi Limit -> bao loi
 
-/*
- * Chieu va toc do tim Home MAC DINH cua tung khop (q1..q4 = ID1..ID4).
- * Chi dung khi lenh JSON "home" khong gui dir / rpm (UI khong biet co khi).
- * rpm la toc do TREN TRUC DONG CO (giong lenh N). *** SUA THEO CO KHI THAT ***
- * Gia tri duoi day chi la gia tri khoi dau thap, an toan, chua duoc kiem tra
- * tren robot.
- */
-static const char s_home_default_dir[SERVO_COUNT] = {'-', '-', '-', '-'};
+// Toc do mac dinh tung khop cho lenh GH (rpm tren truc dong co).
 static const float s_home_default_rpm[SERVO_COUNT] = {60.0f, 60.0f, 60.0f,
                                                       60.0f};
 
@@ -103,11 +92,11 @@ static const float s_home_default_rpm[SERVO_COUNT] = {60.0f, 60.0f, 60.0f,
 
 /* Thong so hinh hoc tay may cho dong hoc thuan (mm), dung chung voi
  * component foward_kinematic. */
-#define ROBOT_L0_MM 274.0
+#define ROBOT_L0_MM 290.0
 #define ROBOT_L1_MM 210.0
 #define ROBOT_L2_MM 175.0
-#define ROBOT_L3_MM 47.0
-#define ROBOT_K_MM 76.0
+#define ROBOT_L3_MM 52.0
+#define ROBOT_K_MM 72.5
 
 /* ---- 2.5 Ty so truyen ---- */
 
@@ -160,7 +149,7 @@ static const robot_ik_config_t s_robot_ik_config = {
 #define RELAY_3 GPIO_NUM_26
 #define RELAY_4 GPIO_NUM_25
 
-// RELAY_COUNT (4) nam trong robot_ctrl.h
+#define RELAY_COUNT 4
 // Muc logic de relay DONG (ON): 1 = HIGH kich, 0 = LOW kich.
 // Doi theo module relay dang dung (nhieu module relay kich muc THAP).
 #define RELAY_ACTIVE_LEVEL 1
@@ -340,25 +329,8 @@ static esp_err_t servo_move(uint8_t id, float angle_deg, float speed_rpm,
  * ============================================================================
  */
 
-/*
- * traj_busy_reject: chan lenh chuyen dong trong luc dang chay quy dao (Q).
- * Chi S / X (dung) va cac lenh doc duoc phep. Tra true neu da chan.
- */
-static bool traj_busy_reject(const char *what) {
-  if (!traj_exec_busy()) {
-    return false;
-  }
-
-  printf("Dang chay quy dao (Q): khong the %s. Go S hoac X de dung.\n", what);
-  return true;
-}
-
 // O <id> ON|OFF - bat/tat servo (0x2A)
-esp_err_t cmd_servo(uint8_t id, int argc, char **argv) {
-  if (strcasecmp(argv[0], "OFF") == 0 && traj_busy_reject("tat servo")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
+static esp_err_t cmd_servo(uint8_t id, int argc, char **argv) {
   if (strcasecmp(argv[0], "ON") == 0) {
     return ezservo_servo_enable(id, true, SERVO_TIMEOUT_MS);
   }
@@ -373,10 +345,6 @@ esp_err_t cmd_servo(uint8_t id, int argc, char **argv) {
 
 // cmd_move: ham dung chung cho R va A. Doc <goc> <rpm> roi goi servo_move().
 static esp_err_t cmd_move(uint8_t id, char **argv, bool absolute) {
-  if (traj_busy_reject("chay R / A")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
   float angle_deg;
   float speed_rpm;
 
@@ -399,25 +367,21 @@ static esp_err_t cmd_move_abs(uint8_t id, int argc, char **argv) {
 }
 
 // S <id> - dung motor CO giam toc (0x31). Dong thoi huy tim Home cua ID do.
-esp_err_t cmd_stop(uint8_t id, int argc, char **argv) {
-  traj_exec_cancel(false); // huy quy dao (task tu dung ca 4 truc)
+static esp_err_t cmd_stop(uint8_t id, int argc, char **argv) {
   s_home_run[id] = false;
+  traj_exec_abort(); // dung 1 truc thi huy luon quy dao PTP/SEQ dang chay
   return ezservo_move_stop(id, SERVO_TIMEOUT_MS);
 }
 
 // X <id> - dung KHAN CAP (0x32), KHONG giam toc
-esp_err_t cmd_estop(uint8_t id, int argc, char **argv) {
-  traj_exec_cancel(true);
+static esp_err_t cmd_estop(uint8_t id, int argc, char **argv) {
   s_home_run[id] = false;
+  traj_exec_abort();
   return ezservo_emergency_stop(id, SERVO_TIMEOUT_MS);
 }
 
 // Z <id> - dat vi tri hien tai = 0 (0x56)
-esp_err_t cmd_zero(uint8_t id, int argc, char **argv) {
-  if (traj_busy_reject("dat goc 0")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
+static esp_err_t cmd_zero(uint8_t id, int argc, char **argv) {
   return ezservo_clear_position(id, SERVO_TIMEOUT_MS);
 }
 
@@ -478,11 +442,6 @@ static void home_task(void *arg) {
   uint32_t leave_bit = 0;
   int leave_ms = 0;
 
-  // Ly do ket thuc, gui ve UI qua json_api_event_home_done():
-  //   origin | stopped | start_failed | io_error | limit_stuck |
-  //   reverse_rejected
-  const char *reason = "stopped";
-
   printf("ID %u: tim Home, cham Limit dao chieu, cham Home dung. Go S %u de "
          "dung tay\n",
          a.id, a.id);
@@ -494,7 +453,6 @@ static void home_task(void *arg) {
         "ID %u: khong chay duoc (Servo OFF / dang chay / Limit ON san?): %s\n",
         a.id, esp_err_to_name(err));
     s_home_run[a.id] = false;
-    json_api_event_home_done(a.id, "start_failed", esp_err_to_name(err));
     vTaskDelete(NULL);
     return;
   }
@@ -506,14 +464,12 @@ static void home_task(void *arg) {
 
     if (err != ESP_OK) {
       printf("ID %u: doc IO loi: %s\n", a.id, esp_err_to_name(err));
-      reason = "io_error";
       break;
     }
 
     // --- 2. Cham Home -> dung ---
     if (input & EZSERVO_IN_ORIGIN) {
       printf("ID %u: cham Home -> dung\n", a.id);
-      reason = "origin";
       break;
     }
 
@@ -525,7 +481,6 @@ static void home_task(void *arg) {
       } else if ((leave_ms += LIMIT_POLL_MS) >= LIMIT_LEAVE_MS) {
         printf("ID %u: khong roi khoi Limit, kiem tra NO/NC / parameter 16\n",
                a.id);
-        reason = "limit_stuck";
         break;
       }
     } else if (input & limit_bit(a.dir)) {
@@ -545,7 +500,6 @@ static void home_task(void *arg) {
       if (err != ESP_OK) {
         printf("ID %u: lenh dao chieu bi driver tu choi: %s -> dung\n", a.id,
                esp_err_to_name(err));
-        reason = "reverse_rejected";
         break;
       }
 
@@ -559,7 +513,6 @@ static void home_task(void *arg) {
   (void)ezservo_move_stop(a.id, SERVO_TIMEOUT_MS);
   s_home_run[a.id] = false;
   printf("ID %u: het tim Home\n", a.id);
-  json_api_event_home_done(a.id, reason, NULL);
   vTaskDelete(NULL);
 }
 
@@ -568,10 +521,6 @@ static void home_task(void *arg) {
  * Tu choi neu Home dang ON hoac ID do dang tim Home (go S truoc).
  */
 static esp_err_t cmd_home(uint8_t id, int argc, char **argv) {
-  if (traj_busy_reject("tim Home")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
   // --- Chieu bat dau ---
   uint8_t dir;
 
@@ -712,14 +661,11 @@ static esp_err_t cmd_get_output(uint8_t id, int argc, char **argv) {
  */
 
 // relay_set: dat 1 relay (idx 0~3) ON/OFF va luu trang thai
-void relay_set(int idx, bool on) {
+static void relay_set(int idx, bool on) {
   gpio_set_level(s_relay_pins[idx],
                  on ? RELAY_ACTIVE_LEVEL : !RELAY_ACTIVE_LEVEL);
   s_relay_on[idx] = on;
 }
-
-// relay_get: trang thai ON/OFF da dat cua relay idx (0~3), dung cho json_api
-bool relay_get(int idx) { return s_relay_on[idx]; }
 
 /*
  * relay_init: cau hinh 4 chan relay la ngo ra, dat OFF TRUOC khi bat ngo ra
@@ -822,11 +768,7 @@ static void cmd_relay(int argc, char **argv) {
  *   goc 360 chi de tai su dung servo_convert, khong dung lam khoang chay.
  * Debug: driver tu choi (ESP_FAIL) khi Servo OFF, Alarm, dang chay lenh khac.
  */
-esp_err_t cmd_jog(uint8_t id, int argc, char **argv) {
-  if (traj_busy_reject("jog")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
+static esp_err_t cmd_jog(uint8_t id, int argc, char **argv) {
   // --- Doc chieu ---
   uint8_t dir;
 
@@ -974,11 +916,6 @@ static void joint_state_store(uint8_t id, double value) {
  * Tao ban sao fk_joint de dao dau q1, q2 (FK_SIGN_*), s_joint van giu
  * nguyen so nguoi dung nhap. Khong lien quan gi den viec chay motor.
  */
-/*
- * fk_compute: tinh FK tu s_joint, tra X Y Z trong result.
- * Dung chung cho print_fk() (monitor) va robot_fk_get() (JSON) de hai ben
- * luon ra cung ket qua.
- */
 static void print_fk(void) {
   robot_fk_result_t result;
 
@@ -1004,7 +941,266 @@ static void print_fk(void) {
   printf("    Vi tri diem cuoi: X=%.3f mm  Y=%.3f mm  Z=%.3f mm\n",
          result.position.x, result.position.y, result.position.z);
 }
+/* --------------------------------------------------------------------------
+ * 11.2b BAO VE LIMIT KHI DANG CHAY (lenh F, K, GH)
+ *
+ * Sau khi gui xong lenh chay cho cac khop, 1 task ngan doc co trang thai
+ * (0x40) cua cac khop do moi GUARD_POLL_MS:
+ *   - Co Limit+/Limit- bat len          -> DUNG CA 4 servo.
+ *   - Co ALARM, hoac doc loi lien tiep  -> DUNG CA 4 servo.
+ *   - Cac khop da het chay              -> task tu ket thuc (khong quet mai).
+ * Khong chay khi dang tim Home (lenh N) de khong pha co che dao chieu.
+ * Truoc khi chay, fk_move_joint() da tu choi khop nao dang cham Limit, nen
+ * "co Limit bat" trong luc chay chinh la vua cham. Driver van tu dung truc
+ * cham Limit bang phan cung; task nay dung cac truc con lai va cap nhat lai
+ * s_joint theo encoder.
+ * -------------------------------------------------------------------------- */
 
+#define GUARD_POLL_MS 30 // Chu ky doc co trang thai
+#define GUARD_FAIL_MAX 3 // Doc loi lien tiep bay nhieu lan thi dung het
+#define GUARD_GRACE_MS                                                         \
+  500 // Cho khop kip bat dau chay, qua ma chua chay = da dung
+#define GUARD_MAX_MS 180000 // Chong treo: theo doi toi da 3 phut
+#define GUARD_USE_ESTOP                                                        \
+  0 // 0 = dung co giam toc (0x31), 1 = dung khan cap (0x32)
+#define GUARD_LIMIT_FLAGS                                                      \
+  (EZSERVO_FLAG_HW_POS_LIMIT | EZSERVO_FLAG_HW_NEG_LIMIT)
+
+static volatile uint8_t s_guard_pending =
+    0;                                    // bit i: khop idx i vua duoc gui lenh
+static volatile uint8_t s_guard_mask = 0; // cac khop task dang theo doi
+static volatile bool s_guard_run = false;
+static volatile TickType_t s_guard_t0[SERVO_COUNT];
+static volatile bool s_guard_seen[SERVO_COUNT];
+
+static bool guard_home_running(void) {
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    if (s_home_run[s_servo_ids[i]]) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+static void guard_stop_all(void) {
+  for (int i = 0; i < SERVO_COUNT; i++) {
+#if GUARD_USE_ESTOP
+    (void)ezservo_emergency_stop(s_servo_ids[i], SERVO_TIMEOUT_MS);
+#else
+    (void)ezservo_move_stop(s_servo_ids[i], SERVO_TIMEOUT_MS);
+#endif
+  }
+}
+
+// Doc vi tri that (0x53) cua 4 servo -> cap nhat s_joint (quy uoc servo)
+static void guard_sync_joint(void) {
+  double drive[SERVO_COUNT];
+
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    int32_t pos = 0;
+
+    if (ezservo_get_actual_pos(s_servo_ids[i], &pos, SERVO_TIMEOUT_MS) !=
+        ESP_OK) {
+      printf("Khong doc duoc vi tri ID %u -> s_joint co the khong con dung\n",
+             s_servo_ids[i]);
+      return;
+    }
+
+    double motor_deg = (double)pos * 360.0 / SERVO_PULSE_PER_REV;
+
+    drive[i] = (i == 2) ? motor_deg / 360.0 / s_gear_ratio[i] * Q3_MM_PER_REV
+                        : motor_deg / s_gear_ratio[i];
+  }
+
+  s_joint.q1 = drive[0];
+  s_joint.q2 = drive[1] - drive[0]; // servo2 = q1 + q2
+  s_joint.q3 = drive[2];
+  s_joint.q4 = drive[3];
+}
+
+static void limit_guard_task(void *arg) {
+  (void)arg;
+
+  int fail[SERVO_COUNT] = {0};
+  bool tripped = false;
+
+  while (!tripped) {
+    if (guard_home_running()) {
+      break; // dang tim Home: de code tim Home tu xu ly Limit
+    }
+
+    uint8_t mask = s_guard_mask;
+    bool busy = false;
+    TickType_t now = xTaskGetTickCount();
+
+    for (int i = 0; i < SERVO_COUNT && !tripped; i++) {
+      if (!(mask & (1u << i))) {
+        continue;
+      }
+
+      uint32_t elapsed_ms =
+          (uint32_t)(now - s_guard_t0[i]) * portTICK_PERIOD_MS;
+      uint32_t st = 0;
+      esp_err_t err =
+          ezservo_get_axis_status(s_servo_ids[i], &st, SERVO_TIMEOUT_MS);
+
+      if (err != ESP_OK) {
+        if (++fail[i] >= GUARD_FAIL_MAX) {
+          printf("!!! ID %u mat giao tiep khi dang chay -> DUNG CA %d SERVO\n",
+                 s_servo_ids[i], SERVO_COUNT);
+          tripped = true;
+        }
+
+        busy = true;
+        continue;
+      }
+
+      fail[i] = 0;
+
+      if (st & GUARD_LIMIT_FLAGS) {
+        printf("!!! ID %u cham Limit%s%s khi dang chay -> DUNG CA %d SERVO\n",
+               s_servo_ids[i], (st & EZSERVO_FLAG_HW_POS_LIMIT) ? "+" : "",
+               (st & EZSERVO_FLAG_HW_NEG_LIMIT) ? "-" : "", SERVO_COUNT);
+        tripped = true;
+      } else if (st & EZSERVO_FLAG_ERROR_ALL) {
+        printf("!!! ID %u bao ALARM khi dang chay -> DUNG CA %d SERVO\n",
+               s_servo_ids[i], SERVO_COUNT);
+        tripped = true;
+      } else if (st & EZSERVO_FLAG_MOTIONING) {
+        s_guard_seen[i] = true;
+        busy = (elapsed_ms < GUARD_MAX_MS) || busy;
+      } else if (!s_guard_seen[i] && elapsed_ms < GUARD_GRACE_MS) {
+        busy = true; // lenh vua gui, chua kip bat dau chay
+      }
+    }
+
+    if (tripped || !busy) {
+      break;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(GUARD_POLL_MS));
+  }
+
+  if (tripped) {
+    guard_stop_all();
+
+    // Doi cac khop dung han (toi da ~2 s) roi moi doc vi tri
+    for (int w = 0; w < 20; w++) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      bool moving = false;
+
+      for (int i = 0; i < SERVO_COUNT; i++) {
+        uint32_t st = 0;
+
+        if (ezservo_get_axis_status(s_servo_ids[i], &st, SERVO_TIMEOUT_MS) !=
+                ESP_OK ||
+            (st & EZSERVO_FLAG_MOTIONING)) {
+          moving = true;
+        }
+      }
+
+      if (!moving) {
+        break;
+      }
+    }
+
+    guard_sync_joint();
+    printf("Da dung. Vi tri cap nhat theo encoder. Dua khop ra khoi Limit "
+           "truoc khi chay tiep.\n");
+    print_fk();
+  }
+
+  s_guard_mask = 0;
+  s_guard_run = false;
+  vTaskDelete(NULL);
+}
+
+/*
+ * limit_guard_go: goi SAU KHI da gui lenh chay cho tat ca khop (de task khong
+ * tranh bus voi luc dang gui). Neu task dang chay thi chi them khop vao.
+ */
+static void limit_guard_go(void) {
+  uint8_t pend = s_guard_pending;
+
+  s_guard_pending = 0;
+
+  if (pend == 0) {
+    return;
+  }
+
+  TickType_t now = xTaskGetTickCount();
+
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    if (pend & (1u << i)) {
+      s_guard_t0[i] = now;
+      s_guard_seen[i] = false;
+    }
+  }
+
+  s_guard_mask |= pend;
+
+  if (s_guard_run) {
+    return;
+  }
+
+  s_guard_run = true;
+
+  if (xTaskCreate(limit_guard_task, "limit_guard", 4096, NULL, 5, NULL) !=
+      pdPASS) {
+    s_guard_run = false;
+    s_guard_mask = 0;
+    printf("Khong tao duoc task bao ve Limit -> chay KHONG co bao ve\n");
+  }
+}
+/* --------------------------------------------------------------------------
+ * 11.2c Lenh POS: DOC GOC THAT (encoder) -> DONG HOC THUAN -> in X Y Z
+ *
+ * Doc vi tri thuc (0x53) cua 4 servo, doi ra goc/mm cua tung khop (chia ty so
+ * truyen, servo2 = q1 + q2 nen q2 = drive2 - drive1), cap nhat s_joint, roi
+ * goi print_fk() de in q1..q4 va X Y Z.
+ *
+ * Vi tri doc ra la so voi goc 0 do lenh Z / tim Home dat. Muon X Y Z dung thi
+ * luc dat goc 0 (Z) robot phai o dung tu the home (q = 0).
+ * Chi doc, khong dieu khien motor nen dung duoc ca khi servo dang OFF.
+ * -------------------------------------------------------------------------- */
+static esp_err_t cmd_read_pos(void) {
+  double drive[SERVO_COUNT];
+  int32_t pulse[SERVO_COUNT];
+
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    esp_err_t err =
+        ezservo_get_actual_pos(s_servo_ids[i], &pulse[i], SERVO_TIMEOUT_MS);
+
+    if (err != ESP_OK) {
+      printf("POS: khong doc duoc vi tri ID %u (%s) -> huy, khong cap nhat\n",
+             s_servo_ids[i], esp_err_to_name(err));
+      return err;
+    }
+
+    double motor_deg = (double)pulse[i] * 360.0 / SERVO_PULSE_PER_REV;
+
+    // Khop tinh tien (idx 2): truc motor -> vong vitme -> mm
+    drive[i] = (i == 2) ? motor_deg / 360.0 / s_gear_ratio[i] * Q3_MM_PER_REV
+                        : motor_deg / s_gear_ratio[i];
+
+    printf("ID %u: %ld pulse -> truc motor %.2f do -> khop %.3f %s\n",
+           s_servo_ids[i], (long)pulse[i], motor_deg, drive[i],
+           (i == 2) ? "mm" : "do");
+  }
+
+  // Luu theo quy uoc SERVO (giong fk_move_joint): servo2 = q1 + q2
+  s_joint.q1 = drive[0];
+  s_joint.q2 = drive[1] - drive[0];
+  s_joint.q3 = drive[2];
+  s_joint.q4 = drive[3];
+
+  printf("Goc servo: q1=%.2f q2=%.2f q3=%.2f q4=%.2f (ID2 truyen %.2f)\n",
+         s_joint.q1, s_joint.q2, s_joint.q3, s_joint.q4, drive[1]);
+
+  print_fk();
+  return ESP_OK;
+}
 /* --------------------------------------------------------------------------
  * 11.3 Luong (A): chay 1 khop
  * -------------------------------------------------------------------------- */
@@ -1061,7 +1257,7 @@ static esp_err_t fk_move_joint(uint8_t id, double value, double drive_value,
 
   // --- Buoc 4: luu gia tri tho de tinh FK ---
   joint_state_store(id, value);
-
+  s_guard_pending |= (uint8_t)(1u << idx); // cho task bao ve Limit theo doi
   return ESP_OK;
 }
 
@@ -1081,11 +1277,7 @@ static esp_err_t fk_move_joint(uint8_t id, double value, double drive_value,
  *   3. Chay lan luot tung khop (fk_move_joint).
  *   4. In vi tri diem cuoi (print_fk).
  */
-esp_err_t cmd_fk_move(int argc, char **argv) {
-  if (traj_busy_reject("chay F")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
+static esp_err_t cmd_fk_move(int argc, char **argv) {
   typedef struct {
     uint8_t id;
     double value;
@@ -1157,7 +1349,7 @@ esp_err_t cmd_fk_move(int argc, char **argv) {
   }
 
   // --- Buoc 3: chay lan luot tung khop ---
-  esp_err_t first_err = ESP_OK; // loi dau tien, tra ve cho json_api
+  esp_err_t first_err = ESP_OK; // loi dau tien neu co khop chay that bai
 
   for (int i = 0; i < count; i++) {
     double drive_value = moves[i].value;
@@ -1174,7 +1366,7 @@ esp_err_t cmd_fk_move(int argc, char **argv) {
       first_err = err;
     }
   }
-
+  limit_guard_go(); // bat bao ve Limit sau khi da gui xong cac khop
   // --- Buoc 4: in vi tri diem cuoi ---
   print_fk();
 
@@ -1229,11 +1421,7 @@ static double ik_joint_distance(const robot_joint_state_t *a,
  * Debug: in ra tung nghiem (quy uoc servo) kem khoang cach toi goc hien tai
  * va nghiem duoc chon.
  */
-esp_err_t cmd_ik_move(int argc, char **argv) {
-  if (traj_busy_reject("chay K")) {
-    return ESP_ERR_INVALID_STATE;
-  }
-
+static esp_err_t cmd_ik_move(int argc, char **argv) {
   if (argc != 8) {
     printf("Sai cu phap. K <x> <y> <z> <phi> <rpm1> <rpm2> <rpm3> <rpm4>\n"
            "  vd: K 300 100 150 0 60 60 60 60\n");
@@ -1322,7 +1510,7 @@ esp_err_t cmd_ik_move(int argc, char **argv) {
   }
 
   // --- Buoc 4b: chay lan luot 4 khop ---
-  esp_err_t first_err = ESP_OK; // loi dau tien, tra ve cho json_api
+  esp_err_t first_err = ESP_OK; // loi dau tien neu co khop chay that bai
 
   for (int i = 0; i < SERVO_COUNT; i++) {
     esp_err_t rerr = fk_move_joint(s_servo_ids[i], value[i], drive[i], rpm[i]);
@@ -1332,7 +1520,7 @@ esp_err_t cmd_ik_move(int argc, char **argv) {
       first_err = rerr;
     }
   }
-
+  limit_guard_go(); // bat bao ve Limit sau khi da gui xong 4 khop
   // --- Buoc 5: in vi tri diem cuoi de doi chieu voi muc tieu ---
   printf("Muc tieu: X=%.3f Y=%.3f Z=%.3f phi=%.2f\n", target.x, target.y,
          target.z, target.phi);
@@ -1387,7 +1575,7 @@ static const char *alarm_type_name(uint8_t t) {
  * cmd_alarm_reset: E <id|ALL> - doc loai Alarm (0x2E) roi Reset Alarm (0x2B).
  * Theo manual, Reset Alarm chi chay khi Servo dang OFF.
  */
-esp_err_t cmd_alarm_reset(uint8_t id, int argc, char **argv) {
+static esp_err_t cmd_alarm_reset(uint8_t id, int argc, char **argv) {
   uint8_t alarm_type = 0;
 
   if (ezservo_get_alarm_type(id, &alarm_type, SERVO_TIMEOUT_MS) == ESP_OK) {
@@ -1528,11 +1716,6 @@ static void print_menu(void) {
       "                           vd: G 1 90 60 2 -45 30 3 180 90 4 360 60\n");
   printf("  GH [rpm]                 Go Home: chay TUYET DOI ca 4 khop ve goc 0"
          "(sau khi dat Home/Z)\n");
-  printf("  Q <x1> <y1> <z1> <phi1> <x2> <y2> <z2> <phi2> <T1> <T2>\n");
-  printf("                           Quy dao bac 5 Cartesian: hien tai -> P1 "
-         "(T1) -> dung -> P2 (T2) -> dung.\n");
-  printf("                           mm / do / giay. Q C <10 so>: chi kiem "
-         "tra. Q ?: trang thai. Q LOG: nhat ky. S / X: dung.\n");
   printf("  F <id> <goc|mm> <rpm> [<id> <goc|mm> <rpm> ...]\n");
   printf("                           Dong hoc thuan: chay TUYET DOI 1~4 khop "
          "cung dong,\n");
@@ -1551,6 +1734,29 @@ static void print_menu(void) {
   printf("                           Chon nghiem gan goc hien tai, tu doi dau "
          "q1/q2, chay nhu F.\n");
   printf("                           vd: K 300 100 150 0 60 60 60 60\n");
+  printf("  PTP [C] <x0 y0 z0 phi0> <xf yf zf phif> <T>\n");
+  printf(
+      "                           Diem toi diem: nhap diem DAU va CUOI (giong "
+      "run_plot p2p). Robot phai dang o\n");
+  printf(
+      "                           diem dau (lech <= 2 mm / 2 do), 4 khop cung "
+      "toi dich sau T giay.\n");
+  printf("                           C = chi kiem tra, khong chay. Bo diem dau "
+         "(chi 5 so) = di tu vi tri hien tai.\n");
+  printf(
+      "                           vd: PTP C 385 0 151 0 300 100 80 0 4   roi "
+      "  PTP 385 0 151 0 300 100 80 0 4\n");
+  printf("  SEQ [C] <z_safe> <t_z> <t_xy> <x y z phi> [<x y z phi> ...]\n");
+  printf(
+      "                           Pick&Place nhieu diem: moi diem nang Z -> di "
+      "ngang -> ha Z,\n");
+  printf(
+      "                           dung o moi diem. vd: SEQ C 110 1.5 5 385 0 "
+      "110 0  -128 252 50 0\n");
+  printf(
+      "  TQ                       Trang thai quy dao dang chay / lan truoc\n");
+  printf("  TEX [0|1]                1 = dung frame 0x80 (mac dinh), 0 = 0x34 "
+         "(Acc/Dec cua driver)\n");
   printf("  P <1~4|ALL> ON|OFF       Kich relay (GPIO ESP32). Go P mot minh de "
          "xem trang thai\n");
   printf("                           vd: P 1 ON   P 3 OFF   P ALL OFF\n");
@@ -1575,10 +1781,6 @@ static void print_menu(void) {
  */
 
 static void cmd_group(int argc, char **argv) {
-  if (traj_busy_reject("chay G")) {
-    return;
-  }
-
   typedef struct {
     uint8_t id;
     int32_t pulse;
@@ -1630,6 +1832,189 @@ static void cmd_group(int argc, char **argv) {
 }
 
 /* ============================================================================
+ * [16b] VE GOC 0: GH [rpm]
+ * ============================================================================
+ */
+
+/*
+ * robot_go_zero (lenh GH): chay TUYET DOI ca 4 khop ve goc 0.
+ * Dung sau khi da tim Home / dat Z: goc 0 cua driver chinh la vi tri Home.
+ * KHONG tim Home (khong doc Limit / Origin); chi la F 1 0 .. 2 0 .. 3 0 .. 4 0
+ * .. nen dung CHUNG kiem tra, quy doi (servo2 = q1 + q2) va luu s_joint cua F.
+ *   rpm > 0: dung 1 toc do (rpm dong co, giong F) cho ca 4 khop;
+ *   rpm <= 0: dung toc do mac dinh tung khop s_home_default_rpm[].
+ */
+static esp_err_t robot_go_zero(double rpm) {
+  char text[SERVO_COUNT * 3][16];
+  char *argv[SERVO_COUNT * 3];
+
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    double v = (rpm > 0.0) ? rpm : (double)s_home_default_rpm[i];
+
+    snprintf(text[i * 3], sizeof(text[0]), "%u", s_servo_ids[i]);
+    snprintf(text[i * 3 + 1], sizeof(text[0]), "0");
+    snprintf(text[i * 3 + 2], sizeof(text[0]), "%.3f", v);
+    argv[i * 3] = text[i * 3];
+    argv[i * 3 + 1] = text[i * 3 + 1];
+    argv[i * 3 + 2] = text[i * 3 + 2];
+  }
+
+  return cmd_fk_move(SERVO_COUNT * 3, argv);
+}
+
+/* ============================================================================
+ * [16c] QUY DAO: PTP, SEQ, TQ, TEX  (logic o component traj_exec)
+ *
+ * Qt/main khong tinh quy dao: o day chi doc tham so tu dong lenh, goi
+ * traj_exec_*. Diem dau luon la VI TRI THUC cua robot (doc encoder).
+ * Cac lenh khac bi chan khi dang chay quy dao (xem handle_command).
+ * ============================================================================
+ */
+
+// traj_exec goi sau moi doan chay xong de s_joint khop voi vi tri thuc
+static void exec_store_joint(const robot_joint_state_t *servo_conv) {
+  s_joint = *servo_conv;
+}
+
+static void traj_exec_setup(void) {
+  traj_exec_cfg_t cfg = {0};
+
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    cfg.ids[i] = s_servo_ids[i];
+    cfg.gear[i] = s_gear_ratio[i];
+    cfg.sign[i] = s_servo_sign[i];
+  }
+
+  cfg.pulse_per_rev = SERVO_PULSE_PER_REV;
+  cfg.q3_mm_per_rev = Q3_MM_PER_REV;
+  cfg.max_speed_pps = SERVO_MAX_SPEED_PPS;
+  cfg.max_pulse = SERVO_MAX_PULSE;
+  cfg.timeout_ms = SERVO_TIMEOUT_MS;
+  cfg.on_joint = exec_store_joint;
+  traj_config_init(&cfg.traj, &s_robot_ik_config);
+
+  esp_err_t err = traj_exec_init(&cfg);
+
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "traj_exec_init loi: %s", esp_err_to_name(err));
+  }
+}
+
+// PTP [C] <x0 y0 z0 phi0> <xf yf zf phif> <T>   hoac   PTP [C] <xf yf zf phif>
+// <T>
+static void cmd_traj_ptp(int argc, char **argv) {
+  bool check = false;
+
+  if (argc > 0 && strcasecmp(argv[0], "C") == 0) {
+    check = true;
+    argc--;
+    argv++;
+  }
+
+  float v[9];
+
+  // 9 so: diem dau + diem cuoi + T.  5 so: chi diem cuoi, diem dau = hien tai
+  if (argc != 9 && argc != 5) {
+    printf("Cu phap: PTP [C] <x0> <y0> <z0> <phi0> <xf> <yf> <zf> <phif> <T>\n"
+           "     hoac: PTP [C] <xf> <yf> <zf> <phif> <T>  (diem dau = vi tri "
+           "hien tai)\n"
+           "vd: PTP C 385 0 151 0 300 100 80 0 4\n");
+    return;
+  }
+
+  for (int i = 0; i < argc; i++) {
+    if (!parse_float(argv[i], &v[i])) {
+      printf("Tham so sai: %s\n", argv[i]);
+      return;
+    }
+  }
+
+  esp_err_t err;
+
+  if (argc == 9) {
+    robot_ik_target_t p0 = {v[0], v[1], v[2], v[3]};
+    robot_ik_target_t target = {v[4], v[5], v[6], v[7]};
+    err = traj_exec_ptp2(&p0, &target, v[8], check);
+  } else {
+    robot_ik_target_t target = {v[0], v[1], v[2], v[3]};
+    err = traj_exec_ptp(&target, v[4], check);
+  }
+
+  if (err == ESP_OK && !check) {
+    printf(
+        "[TRAJ] Bat dau PTP. X = dung khan cap, S = dung, TQ = trang thai\n");
+  } else if (err != ESP_OK) {
+    printf("PTP khong chay: %s\n", esp_err_to_name(err));
+  }
+}
+
+// SEQ [C] <z_safe> <t_z> <t_xy> <x y z phi> [...]
+static void cmd_traj_seq(int argc, char **argv) {
+  bool check = false;
+
+  if (argc > 0 && strcasecmp(argv[0], "C") == 0) {
+    check = true;
+    argc--;
+    argv++;
+  }
+
+  int n = (argc - 3) / 4;
+
+  if (argc < 7 || (argc - 3) % 4 != 0 || n > TRAJ_SEQ_MAX_POINTS - 1) {
+    printf("Cu phap: SEQ [C] <z_safe> <t_z> <t_xy> <x y z phi> [<x y z phi> "
+           "...]  (1~%d diem)\n",
+           TRAJ_SEQ_MAX_POINTS - 1);
+    return;
+  }
+
+  float head[3];
+
+  for (int i = 0; i < 3; i++) {
+    if (!parse_float(argv[i], &head[i])) {
+      printf("Tham so sai: %s\n", argv[i]);
+      return;
+    }
+  }
+
+  static robot_ik_target_t pts[TRAJ_SEQ_MAX_POINTS];
+
+  for (int p = 0; p < n; p++) {
+    float c[4];
+
+    for (int k = 0; k < 4; k++) {
+      if (!parse_float(argv[3 + p * 4 + k], &c[k])) {
+        printf("Tham so sai: %s\n", argv[3 + p * 4 + k]);
+        return;
+      }
+    }
+
+    pts[p] = (robot_ik_target_t){c[0], c[1], c[2], c[3]};
+  }
+
+  esp_err_t err = traj_exec_seq(pts, n, head[0], head[1], head[2], check);
+
+  if (err == ESP_OK && !check) {
+    printf(
+        "[TRAJ] Bat dau SEQ. X = dung khan cap, S = dung, TQ = trang thai\n");
+  } else if (err != ESP_OK) {
+    printf("SEQ khong chay: %s\n", esp_err_to_name(err));
+  }
+}
+
+// TEX [0|1]: chon frame gui lenh chay
+static void cmd_traj_ex(int argc, char **argv) {
+  if (argc == 1 && (strcmp(argv[0], "0") == 0 || strcmp(argv[0], "1") == 0)) {
+    traj_exec_set_use_ex(argv[0][0] == '1');
+  } else if (argc != 0) {
+    printf("Cu phap: TEX [0|1]\n");
+    return;
+  }
+
+  printf("TEX = %d (%s)\n", traj_exec_get_use_ex() ? 1 : 0,
+         traj_exec_get_use_ex() ? "frame 0x80" : "frame 0x34");
+}
+
+/* ============================================================================
  * [17] XU LY 1 DONG LENH
  * ============================================================================
  */
@@ -1659,13 +2044,6 @@ static const cmd_entry_t *find_command(const char *name) {
  *   4. ID don le -> goi handler 1 lan; ALL -> goi lan luot cho s_servo_ids[].
  */
 static void handle_command(char *line) {
-  // --- 0. Dong JSON (bat dau bang '{') -> json_api.c xu ly, lenh text ben
-  //        duoi van chay song song nhu cu ---
-  if (line[0] == '{') {
-    json_api_handle_line(line);
-    return;
-  }
-
   // --- 1. Tach token ---
   char *argv[CMD_MAX_TOKENS];
   int argc = 0;
@@ -1687,10 +2065,18 @@ static void handle_command(char *line) {
     return;
   }
 
+  // Dang chay quy dao PTP/SEQ: chi nhan lenh dung / xem trang thai
+  if (traj_exec_busy() && strcasecmp(argv[0], "X") != 0 &&
+      strcasecmp(argv[0], "S") != 0 && strcasecmp(argv[0], "TQ") != 0) {
+    printf("Dang chay quy dao: chi nhan X (dung khan cap), S (dung), TQ "
+           "(trang thai), H\n");
+    return;
+  }
+
   // Go "X" mot minh (khong can nhap ID/ALL) -> dung khan cap NGAY ca 4 servo
   if (strcasecmp(argv[0], "X") == 0 && argc == 1) {
     printf("!!! EMERGENCY STOP TAT CA %d SERVO !!!\n", SERVO_COUNT);
-    traj_exec_cancel(true);
+    traj_exec_abort(); // task quy dao khong gui them chang nao nua
 
     for (int i = 0; i < SERVO_COUNT; i++) {
       s_home_run[s_servo_ids[i]] = false;
@@ -1721,6 +2107,30 @@ static void handle_command(char *line) {
     return;
   }
 
+  if (strcasecmp(argv[0], "PTP") == 0) {
+    cmd_traj_ptp(argc - 1, argv + 1);
+    return;
+  }
+
+  if (strcasecmp(argv[0], "SEQ") == 0) {
+    cmd_traj_seq(argc - 1, argv + 1);
+    return;
+  }
+
+  if (strcasecmp(argv[0], "TQ") == 0) {
+    traj_exec_print_status();
+    return;
+  }
+  // POS: doc encoder 4 servo -> dong hoc thuan -> in X Y Z hien tai
+  if (strcasecmp(argv[0], "POS") == 0) {
+    (void)cmd_read_pos();
+    return;
+  }
+  if (strcasecmp(argv[0], "TEX") == 0) {
+    cmd_traj_ex(argc - 1, argv + 1);
+    return;
+  }
+
   // GH [rpm]: chay tuyet doi ca 4 khop ve goc 0 (sau khi da dat Home / Z)
   if (strcasecmp(argv[0], "GH") == 0) {
     float rpm = 0.0f;
@@ -1737,11 +2147,6 @@ static void handle_command(char *line) {
       printf("GH loi: %s\n", esp_err_to_name(err));
     }
 
-    return;
-  }
-
-  if (strcasecmp(argv[0], "Q") == 0) {
-    traj_exec_cmd_text(argc - 1, argv + 1);
     return;
   }
 
@@ -1797,19 +2202,11 @@ static void handle_command(char *line) {
  * read_line: doc 1 dong tu monitor vao buf, ket thuc bang Enter.
  * Monitor khong tu hien ky tu dang go, nen ham nay in lai tung ky tu
  * nhan duoc va xu ly Backspace. Dong rong bi bo qua.
- *
- * Dong JSON (ky tu dau la '{', do Qt gui): KHONG in lai (echo), neu khong
- * Qt se nhan lai chinh yeu cau cua minh. Sau dong JSON dau tien cung khong in
- * dau nhac "> " nua de khong chen vao luong phan hoi.
  */
 static void read_line(char *buf, size_t size) {
   size_t len = 0;
-  bool json_line = false;
-
-  if (!json_api_seen()) {
-    printf("> ");
-    fflush(stdout);
-  }
+  printf("> ");
+  fflush(stdout);
 
   while (1) {
     int c = getchar();
@@ -1828,9 +2225,7 @@ static void read_line(char *buf, size_t size) {
 
       buf[len] = '\0';
 
-      if (!json_line) {
-        printf("\n");
-      }
+      printf("\n");
 
       return;
     }
@@ -1839,140 +2234,19 @@ static void read_line(char *buf, size_t size) {
     if ((c == '\b' || c == 0x7F) && len > 0) {
       len--;
 
-      if (!json_line) {
-        printf("\b \b");
-        fflush(stdout);
-      }
+      printf("\b \b");
+      fflush(stdout);
 
       continue;
     }
 
     // Ky tu in duoc
     if (isprint(c) && len < size - 1) {
-      if (len == 0 && c == '{') {
-        json_line = true;
-      }
-
       buf[len++] = (char)c;
 
-      if (!json_line) {
-        putchar(c);
-        fflush(stdout);
-      }
+      putchar(c);
+      fflush(stdout);
     }
-  }
-}
-
-/* ============================================================================
- * [18b] HAM MO CUA CHO json_api.c  (khai bao trong robot_ctrl.h)
- *
- * Lenh JSON dung lai dung cac ham o tren, khong viet lai logic. Cac ham duoi
- * day chi la lop boc mong cho nhung ham static (home, FK, s_joint).
- * ============================================================================
- */
-
-/*
- * robot_home: tim Home cho 1 ID (giong lenh N). dir NULL / rpm <= 0 -> dung
- * gia tri mac dinh cua khop (s_home_default_dir / s_home_default_rpm).
- */
-esp_err_t robot_home(uint8_t id, const char *dir, float rpm) {
-  if (id < 1 || id > SERVO_COUNT) {
-    return ESP_ERR_INVALID_ARG;
-  }
-
-  uint8_t idx = joint_index_from_id(id);
-
-  char dir_text[2] = {(dir != NULL) ? dir[0] : s_home_default_dir[idx], '\0'};
-  char rpm_text[24];
-  snprintf(rpm_text, sizeof(rpm_text), "%.3f",
-           (rpm > 0.0f) ? (double)rpm : (double)s_home_default_rpm[idx]);
-
-  char *argv[2] = {dir_text, rpm_text};
-
-  return cmd_home(id, 2, argv);
-}
-
-// robot_is_homing: true neu home_task cua ID dang chay
-bool robot_is_homing(uint8_t id) {
-  return id <= EZSERVO_SLAVE_ID_MAX && s_home_run[id];
-}
-
-/*
- * robot_fk_get: goc khop (quy uoc NHAP) + vi tri diem cuoi (cung FK voi F, K).
- * s_joint luu gia tri da nhan s_servo_sign (+-1), nen nhan lai cung dau se ra
- * dung so da nhap.
- */
-esp_err_t robot_fk_get(robot_joint_state_t *joint, robot_fk_result_t *result) {
-  joint->q1 = s_joint.q1 * s_servo_sign[0];
-  joint->q2 = s_joint.q2 * s_servo_sign[1];
-  joint->q3 = s_joint.q3 * s_servo_sign[2];
-  joint->q4 = s_joint.q4 * s_servo_sign[3];
-
-  return robot_fk_calculate(&s_robot_fk_config, joint, result);
-}
-
-/*
- * robot_traj_config: cau hinh cho component trajectory, lay tu CHINH cac hang
- * so o tren (hinh hoc, dau, ty so, xung/vong) de khong co 2 nguon su that.
- */
-const traj_robot_t *robot_traj_config(void) {
-  static traj_robot_t cfg;
-  static volatile bool ready = false;
-
-  if (!ready) {
-    cfg.ik = s_robot_ik_config;
-
-    for (int i = 0; i < SERVO_COUNT; i++) {
-      cfg.sign[i] = s_servo_sign[i];
-      cfg.gear[i] = s_gear_ratio[i];
-    }
-
-    cfg.q3_mm_per_rev = Q3_MM_PER_REV;
-    cfg.pulse_per_rev = SERVO_PULSE_PER_REV;
-    ready = true;
-  }
-
-  return &cfg;
-}
-
-// robot_joint_store_hand: goc NHAP (hand) -> s_joint (da nhan dau servo)
-void robot_joint_store_hand(const robot_joint_state_t *hand) {
-  s_joint.q1 = hand->q1 * s_servo_sign[0];
-  s_joint.q2 = hand->q2 * s_servo_sign[1];
-  s_joint.q3 = hand->q3 * s_servo_sign[2];
-  s_joint.q4 = hand->q4 * s_servo_sign[3];
-}
-
-/*
- * robot_go_zero (lenh GH / JSON go_home): chay TUYET DOI ca 4 khop ve goc 0.
- * Dung sau khi da tim Home / dat Z: goc 0 cua driver chinh la vi tri Home.
- * KHONG tim Home (khong doc Limit / Origin); chi la F 1 0 .. 2 0 .. 3 0 .. 4 0
- * .. nen dung CHUNG kiem tra, quy doi (servo2 = q1 + q2) va luu s_joint cua F.
- *   rpm > 0: dung 1 toc do (rpm dong co, giong F) cho ca 4 khop;
- *   rpm <= 0: dung toc do mac dinh tung khop s_home_default_rpm[].
- */
-esp_err_t robot_go_zero(double rpm) {
-  char text[SERVO_COUNT * 3][16];
-  char *argv[SERVO_COUNT * 3];
-
-  for (int i = 0; i < SERVO_COUNT; i++) {
-    double v = (rpm > 0.0) ? rpm : (double)s_home_default_rpm[i];
-
-    snprintf(text[i * 3], sizeof(text[0]), "%u", s_servo_ids[i]);
-    snprintf(text[i * 3 + 1], sizeof(text[0]), "0");
-    snprintf(text[i * 3 + 2], sizeof(text[0]), "%.3f", v);
-    argv[i * 3] = text[i * 3];
-    argv[i * 3 + 1] = text[i * 3 + 1];
-    argv[i * 3 + 2] = text[i * 3 + 2];
-  }
-
-  return cmd_fk_move(SERVO_COUNT * 3, argv);
-}
-
-// robot_joint_zero: sau set_zero (0x56) goc khop da luu cua ID do = 0
-void robot_joint_zero(uint8_t id) {
-  if (id >= 1 && id <= SERVO_COUNT) {
-    joint_state_store(id, 0.0);
   }
 }
 
@@ -1985,9 +2259,8 @@ void app_main(void) {
   /* =====================================
    * 0. CONSOLE UART0 CO BO DEM RX
    *
-   * Mac dinh console doc thang FIFO phan cung (128 byte). 1 dong JSON tu Qt
-   * den 1 luc, trong luc vong lap dang ngu 10 ms (read_line), co the lam
-   * tran FIFO va mat ky tu -> cai driver UART0 voi bo dem 1024 byte.
+   * Dung bo dem 1024 byte de giu ky tu nhap tu monitor trong luc
+   * vong lap dang xu ly lenh hoac cho doc tiep.
    * ===================================== */
 
   ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0));
@@ -2019,6 +2292,7 @@ void app_main(void) {
   ESP_LOGI(TAG, "Khoi tao RS485 thanh cong");
 
   relay_init();
+  traj_exec_setup();
 
   /*
    * Khong tu bat servo khi khoi dong.

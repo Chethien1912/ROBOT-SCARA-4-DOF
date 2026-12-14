@@ -211,7 +211,9 @@ esp_err_t robot_ik_calculate(
     // CHECK WORKSPACE
     // =================================================
 
-    if (c2 < -1.0 || c2 > 1.0) {
+    // Cho sai so lam tron 1e-9: tay duoi thang (q2 = 0, r = l1 + l2) tinh tu FK
+    // co the cho c2 = 1.0000000000000004. Doan kep ben duoi xu ly phan du.
+    if (c2 < -1.0 - 1e-9 || c2 > 1.0 + 1e-9) {
         return ESP_ERR_NOT_FOUND;
     }
 

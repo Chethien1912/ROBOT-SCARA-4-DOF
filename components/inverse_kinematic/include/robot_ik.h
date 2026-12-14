@@ -20,7 +20,7 @@ extern "C" {
 #define Q2_MIN (-130.0)
 #define Q2_MAX (130.0)
 
-#define Q3_MIN (-151.0)
+#define Q3_MIN (-165.5)
 #define Q3_MAX (0.0)
 
 #define Q4_MIN (-180.0)

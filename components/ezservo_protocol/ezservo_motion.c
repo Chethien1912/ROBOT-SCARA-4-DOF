@@ -82,6 +82,54 @@ esp_err_t ezservo_move_abs_pos(
 
 
 /* =====================================================
+ * 0x80 - MoveSingleAxisAbsPosEx (Communication manual, bang Frame type)
+ *
+ * Gui  : 40 byte
+ *          [0..3]   Absolute position [pulse]
+ *          [4..7]   Speed [pps]
+ *          [8..11]  Flag option: 0x0002 dung Custom Accel. Time,
+ *                                0x0004 dung Custom Decel. Time
+ *          [12..13] Custom Accel. Time [ms] (1~9999)
+ *          [14..15] Custom Decel. Time [ms] (1~9999)
+ *          [16..39] Reserved (0)
+ * Nhan : 1 byte Communication status
+ *
+ * Luu y: thu tu byte cua 2 truong 2 byte theo cung quy uoc low byte truoc
+ * nhu cac truong 4 byte khac; CHUA kiem chung tren driver that.
+ * ===================================================== */
+
+esp_err_t ezservo_move_abs_pos_ex(
+    uint8_t slave_id,
+    int32_t abs_pos,
+    uint32_t speed_pps,
+    uint16_t acc_ms,
+    uint16_t dec_ms,
+    uint32_t timeout_ms
+)
+{
+    if (speed_pps == 0 ||
+        acc_ms < EZSERVO_EX_TIME_MIN_MS || acc_ms > EZSERVO_EX_TIME_MAX_MS ||
+        dec_ms < EZSERVO_EX_TIME_MIN_MS || dec_ms > EZSERVO_EX_TIME_MAX_MS)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t data[40] = {0};
+
+    put_u32_le(&data[0], (uint32_t)abs_pos);
+    put_u32_le(&data[4], speed_pps);
+    put_u32_le(&data[8], EZSERVO_EX_FLAG_CUSTOM_ACC | EZSERVO_EX_FLAG_CUSTOM_DEC);
+    data[12] = (uint8_t)(acc_ms);
+    data[13] = (uint8_t)(acc_ms >> 8);
+    data[14] = (uint8_t)(dec_ms);
+    data[15] = (uint8_t)(dec_ms >> 8);
+
+    return ezservo_send(slave_id, EZSERVO_CMD_MOVE_ABS_POS_EX, data,
+                        sizeof(data), NULL, 0, NULL, timeout_ms);
+}
+
+
+/* =====================================================
  * 0x31 - MoveStop (manual tr. 18)
  *
  * Gửi  : 0 byte

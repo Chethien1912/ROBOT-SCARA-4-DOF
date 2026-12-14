@@ -1,0 +1,88 @@
+function [P0, Pf, V0, Vf, t0, tf] = MultiPoint_Sequencer(t)
+%==========================================================================
+% KHOI DIEU PHOI CHUOI N DIEM DOC LAP CHO SCARA 4-DOF (SIMULINK / MCU)
+%
+% - Diem xuat phat (Home): [0; 252; 110; 0]
+% - Tu dong chay lan luot qua tat ca cac cot trong ma tran waypoints
+% - Moi cap diem tu dong chia 3 chang:
+%     1) Nhac truc Z len cao do an toan (z_safe)
+%     2) Di chuyen ngang (X, Y, phi) sang toa do diem tiep theo
+%     3) Ha truc Z xuong cao do muc tieu
+%==========================================================================
+
+% 1. KHAI BAO DIEM XUAT PHAT VA DANH SACH DIEM MUC TIEU [x; y; z; phi]
+P_home = [385; 0; 110; 0];   % Diem xuat phat ban dau (mm, mm, mm, deg)
+
+waypoints = [
+   -128,     0,    0, 385;   % Toa do X (mm): P1 = -128, P2 = 0
+    252,  -252, -385,   0;   % Toa do Y (mm): P1 = 252,  P2 = -252
+     50,    50,  10,  110;   % Cao do Z_pick (mm): nam trong [10, 115] mm
+      0,     0,    0,   0    % Goc huong dau gap phi (deg): nen de 0 hoac cung dau Y
+];
+
+% Ghep P_home vao dau danh sach (Tong cong 1 + N diem)
+all_pts = [P_home, waypoints];
+
+% 2. THONG SO THOI GIAN & CAO DO AN TOAN
+z_safe = 110.0;   % Cao do nhac vat an toan (<= 118.9 mm)
+t_z    = 1.5;     % Thoi gian len/xuong truc Z (s)
+t_xy   = 5.0;     % Thoi gian di chuyen ngang (s)
+
+% Van toc dau va cuoi moi chang bang 0 (dung chinh xac tai moi diem)
+V0 = zeros(4, 1);
+Vf = zeros(4, 1);
+
+% 3. TINH TOAN CHU TRINH CHO N DIEM
+num_pts = size(all_pts, 2);
+cycle_T = t_z + t_xy + t_z;            % 6.0s cho moi cap diem
+total_T = (num_pts - 1) * cycle_T;     % 5 diem (Home + 4 diem) -> 24.0s
+
+% Giu nguyen robot tai diem cuoi cung khi chay het hanh trinh
+if t >= total_T
+    P_end = all_pts(:, end);
+    P0 = P_end;
+    Pf = P_end;
+    t0 = total_T - t_z;
+    tf = total_T;
+    return;
+end
+
+% Bao ve khi t < 0
+t_clamped = max(0.0, t);
+
+% Xac dinh dang o cap diem thu may (seg_idx tu 1 den num_pts - 1)
+seg_idx = floor(t_clamped / cycle_T) + 1;
+if seg_idx >= num_pts
+    seg_idx = num_pts - 1;
+end
+
+t_base  = (seg_idx - 1) * cycle_T;
+t_local = t_clamped - t_base;
+
+P_curr    = all_pts(:, seg_idx);
+P_next    = all_pts(:, seg_idx + 1);
+P_curr_up = [P_curr(1); P_curr(2); z_safe; P_curr(4)];
+P_next_up = [P_next(1); P_next(2); z_safe; P_next(4)];
+
+% 4. PHAN DOAN 3 CHANG CHO CAP DIEM HIEN TAI
+if t_local < t_z
+    % Chang 1: Nhac thang dung len z_safe
+    P0 = P_curr;
+    Pf = P_curr_up;
+    t0 = t_base;
+    tf = t_base + t_z;
+elseif t_local < (t_z + t_xy)
+    % Chang 2: Di chuyen ngang o do cao an toan
+    P0 = P_curr_up;
+    Pf = P_next_up;
+    t0 = t_base + t_z;
+    tf = t_base + t_z + t_xy;
+else
+    % Chang 3: Ha thang dung xuong diem muc tieu
+    P0 = P_next_up;
+    Pf = P_next;
+    t0 = t_base + t_z + t_xy;
+    tf = t_base + cycle_T;
+end
+
+end

@@ -42,6 +42,14 @@
 // FAS_VelocityOverride: toc do moi phai > 30 pps (Comm. manual tr. 20)
 #define EZSERVO_VELOCITY_OVERRIDE_MIN_PPS  31
 
+// 0x80 FAS_MoveSingleAxisAbsPosEx: chay tuyet doi voi thoi gian tang/giam toc
+// TUY CHON [msec] (Comm. manual, bang Frame type, tr. 22)
+#define EZSERVO_CMD_MOVE_ABS_POS_EX     0x80
+#define EZSERVO_EX_FLAG_CUSTOM_ACC      0x0002  // Dung Custom Accel. Time
+#define EZSERVO_EX_FLAG_CUSTOM_DEC      0x0004  // Dung Custom Decel. Time
+#define EZSERVO_EX_TIME_MIN_MS          1
+#define EZSERVO_EX_TIME_MAX_MS          9999
+
 #define EZSERVO_LIMIT_DIR_MINUS         0       // Toi Limit-
 #define EZSERVO_LIMIT_DIR_PLUS          1       // Toi Limit+
 
